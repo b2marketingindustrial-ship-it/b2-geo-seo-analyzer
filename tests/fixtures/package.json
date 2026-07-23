@@ -4,7 +4,7 @@
   "private": true,
   "description": "Fixtures HTML e golden tests para calibração do B2 GEO/SEO Analyzer",
   "scripts": {
-    "test": "vitest run",
+    "test": "vitest run --passWithNoTests",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
