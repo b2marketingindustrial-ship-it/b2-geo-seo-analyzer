@@ -16,7 +16,8 @@
   "dependencies": {
     "@b2/analyzers": "workspace:*",
     "@b2/contracts": "workspace:*",
-    "playwright": "^1.49.1"
+    "playwright": "^1.49.1",
+    "undici": "^8.9.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",

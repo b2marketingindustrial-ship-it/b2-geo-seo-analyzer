@@ -15,6 +15,8 @@
  */
 
 import { resolve4, resolve6 } from 'dns/promises';
+import { lookup as dnsLookup } from 'dns';
+import { isIP } from 'net';
 import { URL } from 'url';
 
 // ──── Blocked IP ranges ────
@@ -77,12 +79,24 @@ export async function validateUrl(url: string): Promise<SsrfValidationResult> {
     return { valid: false, reason: `Port not allowed: ${port}` };
   }
 
-  // 3. Resolver DNS
+  // 3. Resolver IPs — hostnames com IP literal são validados diretamente
+  //    (resolve4/resolve6 não resolvem literais de forma consistente entre plataformas,
+  //    o que abria um bypass: ex. http://169.254.169.254/ escapava da checagem).
   let ips: string[] = [];
-  try {
-    ips = await resolveDns(hostname);
-  } catch {
-    return { valid: false, reason: `DNS resolution failed for: ${hostname}` };
+  const literalHost = hostname.startsWith('[') && hostname.endsWith(']')
+    ? hostname.slice(1, -1) // IPv6 entre colchetes na URL
+    : hostname;
+  if (isIP(literalHost)) {
+    ips = [literalHost];
+  } else {
+    try {
+      ips = await resolveDns(hostname);
+    } catch {
+      return { valid: false, reason: `DNS resolution failed for: ${hostname}` };
+    }
+    if (ips.length === 0) {
+      return { valid: false, reason: `DNS resolution returned no addresses for: ${hostname}` };
+    }
   }
 
   // 4. Validar IPs contra ranges bloqueados
@@ -108,6 +122,58 @@ export async function validateRedirect(
 
   // 5. Repetir validação a cada redirect
   return validateUrl(redirectUrl);
+}
+
+// ──── Connect-time guard (anti DNS-rebinding) ────
+
+interface LookupAddress {
+  address: string;
+  family: number;
+}
+
+type LookupCallback = (
+  err: NodeJS.ErrnoException | null,
+  address: string | LookupAddress[],
+  family?: number,
+) => void;
+
+/**
+ * Cria uma função `lookup` compatível com o conector do undici que valida o IP
+ * NO MOMENTO DA CONEXÃO.
+ *
+ * Fecha a janela de TOCTOU / DNS-rebinding: mesmo que a validação inicial da
+ * URL tenha resolvido um IP público, um atacante poderia fazer o DNS resolver
+ * para um IP interno na hora do `fetch`. Como o undici usa esta função para
+ * obter o IP e conecta exatamente nele, revalidamos o endereço efetivamente
+ * usado e recusamos qualquer IP privado/reservado.
+ */
+export function createSafeLookup() {
+  return (
+    hostname: string,
+    options: { family?: number; all?: boolean } | number,
+    callback: LookupCallback,
+  ): void => {
+    const opts = typeof options === 'number' ? { family: options } : (options ?? {});
+    dnsLookup(hostname, { ...opts, all: true }, (err, addresses) => {
+      if (err) return callback(err, '', undefined);
+      const list = addresses as unknown as LookupAddress[];
+      for (const addr of list) {
+        if (!isIpAllowed(addr.address)) {
+          const blocked: NodeJS.ErrnoException = new Error(
+            `SSRF blocked at connect: ${addr.address}`,
+          );
+          blocked.code = 'ESSRFBLOCKED';
+          return callback(blocked, '', undefined);
+        }
+      }
+      if (list.length === 0) {
+        return callback(new Error(`No addresses for ${hostname}`), '', undefined);
+      }
+      // Fixa o primeiro IP validado. Respeita o formato esperado pelo chamador.
+      if (opts.all) return callback(null, list);
+      callback(null, list[0]!.address, list[0]!.family);
+    });
+  };
 }
 
 // ──── DNS resolution ────

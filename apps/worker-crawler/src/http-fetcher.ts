@@ -4,7 +4,19 @@
  * @see docs/05_CRAWLER_E_ANALISADORES.md — Coleta HTTP
  */
 
-import { validateUrl, validateRedirect, withTimeout } from './ssrf-guard';
+import { Agent } from 'undici';
+import { validateUrl, validateRedirect, withTimeout, createSafeLookup } from './ssrf-guard';
+
+/**
+ * Dispatcher com validação de IP no connect (anti DNS-rebinding).
+ * Reaproveitado entre requests; timeouts alinhados ao TIMEOUT_MS abaixo.
+ */
+const ssrfDispatcher = new Agent({
+  connect: { lookup: createSafeLookup() as any },
+  connectTimeout: 10_000,
+  headersTimeout: 20_000,
+  bodyTimeout: 20_000,
+});
 
 export interface HttpFetchResult {
   url: string;
@@ -90,7 +102,9 @@ async function fetchSingle(url: string): Promise<HttpFetchResult> {
         },
         redirect: 'manual', // We handle redirects ourselves for SSRF validation
         signal: controller.signal,
-      }),
+        // Valida o IP no connect (anti DNS-rebinding). `dispatcher` é específico do undici.
+        dispatcher: ssrfDispatcher,
+      } as RequestInit & { dispatcher: Agent }),
       TIMEOUT_MS
     );
 
