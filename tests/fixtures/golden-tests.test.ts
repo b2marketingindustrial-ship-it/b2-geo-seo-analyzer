@@ -255,12 +255,12 @@ describe("Golden Tests — SEO Score", () => {
     // Fixture 1 tem: title descritivo, description, canonical, robots index, h1, lang, schema válido, imagens com alt
     // Deve ter score alto (>= 85). Coverage < 1.0 esperado pois performance e mobile não foram testados.
     expect(result.score).toBeGreaterThanOrEqual(85);
-    // Coverage: 6 de 8 categorias testadas (indexability, on_page_metadata, content, structure_links, images_media, schemas)
-    // Performance (peso 15) e mobile_accessibility (peso 7) não testadas → coverage ~ 0.66 ponderado
+    // Coverage: categorias medidas (indexability, on_page_metadata, content, images_media, schemas).
+    // Performance, mobile_accessibility e structure_links não têm regras no ruleset v1 → coverage ~ 0.66 ponderado.
     expect(result.coverage).toBeGreaterThanOrEqual(0.6);
-    // Confidence < 50 esperado: categorias structure_links, performance, mobile_accessibility
-    // não testadas reduzem a confiança geral do modelo.
-    expect(result.confidence).toBeGreaterThan(30);
+    // Confidence recalibrada: uma página bem medida deve ter confiança ao menos MODERADA (>= 60),
+    // não o valor artificialmente baixo do modelo antigo (produto de quatro fatores < 1).
+    expect(result.confidence).toBeGreaterThanOrEqual(60);
 
     // Nenhum gate crítico ativado
     const activeGates = result.gates.filter((g) => g.active);
@@ -306,7 +306,7 @@ describe("Golden Tests — SEO Score", () => {
     console.log(`Fixture 2 (noindex) — Score: ${result.score}, Gate ativado: ${noindexGate!.explanation}`);
   });
 
-  it("Fixture 3 — Genérico: score baixo-médio (30-60)", () => {
+  it("Fixture 3 — Genérico: penalizado nas categorias medidas, cobertura baixa", () => {
     const html = readFixture("3-generico.html");
     const facts = createBaseFacts(html, "https://www.empresa-generica.com.br/");
 
@@ -328,12 +328,15 @@ describe("Golden Tests — SEO Score", () => {
       gates: ruleset.gates,
     });
 
-    // Fixture 3 tem: title genérico, description pobre, sem idioma, imagem sem alt, sem canonical, sem schema
-    // NOTA: Score atual elevado porque penalidades são suavizadas pelo modelo atual.
-    // A calibração fina (Fase 0) ajustará os pesos para diferenciar melhor páginas genéricas.
-    // Por enquanto, validamos que os findings individuais estão corretos.
-    expect(result.score).toBeGreaterThanOrEqual(70); // Reflete estado pré-calibração
-    expect(result.score).toBeLessThanOrEqual(100);
+    // Fixture 3 (genérico): title/description genéricos, sem idioma, sem canonical, sem schema, sem noindex.
+    // Pela metodologia (docs/06 §13): ausências (canonical/schema/robots) NÃO penalizam o score
+    // diretamente — reduzem a COBERTURA. O score reflete apenas as categorias efetivamente medidas
+    // (metadados genéricos e conteúdo sem idioma), ficando visivelmente abaixo de uma página saudável,
+    // com cobertura baixa sinalizando os gaps.
+    expect(result.score).toBeLessThanOrEqual(85); // penalizado vs. página saudável (100)
+    expect(result.score).toBeGreaterThanOrEqual(50);
+    // Cobertura baixa é o sinal honesto dos gaps (canonical/schema/robots ausentes + categorias sem regra).
+    expect(result.coverage).toBeLessThanOrEqual(0.5);
 
     // Title deve ser WARN (genérico)
     const titleFinding = findings.find((f) => f.ruleKey === "seo.metadata.title");
@@ -416,6 +419,36 @@ describe("Golden Tests — SEO Score", () => {
     expect(result.score).toBeGreaterThanOrEqual(70);
 
     console.log(`Fixture 5 (sem evidências) — Score: ${result.score}`);
+  });
+
+  // Invariante central de correção do motor: independentemente dos números exatos,
+  // o score DEVE discriminar qualidade. Antes da calibração, categorias sem regra
+  // recebiam "100 grátis" e inflavam páginas ruins até ~91 (score não discriminava).
+  it("Discriminação: página saudável pontua acima da genérica, com cobertura maior", () => {
+    const score = (file: string) => {
+      const facts = createBaseFacts(readFixture(file), "https://x.example/");
+      const findings = ruleset.rules.map((rule) =>
+        evaluateRule(rule, facts, (r, f) => customEvaluator(r.key, f))
+      );
+      return calculateScore({
+        scoreType: "seo",
+        rulesetVersion: ruleset.version,
+        categories: ruleset.categories.map((c) => ({ key: c.key, name: c.name, weight: c.weight, penaltyCap: c.penaltyCap, version: c.version })),
+        findings,
+        gates: ruleset.gates,
+      });
+    };
+    const healthy = score("1-saudavel.html");
+    const generic = score("3-generico.html");
+
+    // Discriminação de qualidade: saudável estritamente melhor que genérica.
+    expect(healthy.score).toBeGreaterThan(generic.score);
+    // A genérica tem mais lacunas → cobertura menor (sinal honesto, docs/06 §13).
+    expect(generic.coverage).toBeLessThan(healthy.coverage);
+    // Regressão anti-inflação: a genérica não pode voltar a "quase perfeita".
+    expect(generic.score).toBeLessThan(90);
+
+    console.log(`Discriminação — saudável ${healthy.score}/cov ${healthy.coverage} vs genérica ${generic.score}/cov ${generic.coverage}`);
   });
 });
 

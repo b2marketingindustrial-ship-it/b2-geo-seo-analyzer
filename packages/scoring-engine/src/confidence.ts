@@ -25,27 +25,42 @@ export interface ConfidenceInput {
  * Calcula a confiança geral da análise
  */
 export function calculateConfidence(categories: ScoreCategory[]): number {
-  // Calcular métricas a partir das categorias
-  const coverage = calculateAverageCoverage(categories);
+  // ruleReliability: confiança média das regras efetivamente avaliadas (0-1).
   const ruleReliability = calculateAverageConfidence(categories);
 
-  // collectionQuality: baseado em se todos os módulos esperados foram executados
-  const collectionQuality = categories.every((c) => c.coverage > 0) ? 1.0 : 0.7;
+  // coverage: proporção ponderada das categorias que puderam ser medidas.
+  const coverage = calculateAverageCoverage(categories);
 
-  // sourceAgreement: simplificado - baseado em concordância entre módulos
-  const sourceAgreement = categories.length >= 4 ? 0.9 : 0.7;
+  // collectionQuality: penalização leve quando faltam módulos/categorias.
+  const collectionQuality = categories.every((c) => c.coverage > 0) ? 1.0 : 0.85;
 
-  return confidenceFormula({
-    coverage,
-    collectionQuality,
-    sourceAgreement,
-    ruleReliability,
-  });
+  // sourceAgreement: concordância entre fontes/módulos (simplificado).
+  const sourceAgreement = categories.length >= 4 ? 1.0 : 0.9;
+
+  return confidenceFormula({ coverage, collectionQuality, sourceAgreement, ruleReliability });
 }
 
+/**
+ * Confiança calibrada (0-100).
+ *
+ * A confiabilidade das regras avaliadas domina o resultado; a cobertura
+ * modula suavemente (0.5–1.0) em vez de multiplicar diretamente — assim uma
+ * página bem medida em parte das categorias mantém confiança razoável, sem o
+ * colapso do modelo antigo (produto de quatro fatores < 1).
+ */
 export function confidenceFormula(input: ConfidenceInput): number {
-  const raw = input.coverage * input.collectionQuality * input.sourceAgreement * input.ruleReliability;
-  return Math.round(raw * 100);
+  const coverageFactor = 0.5 + 0.5 * clamp01(input.coverage);
+  const raw =
+    clamp01(input.ruleReliability) *
+    coverageFactor *
+    clamp01(input.collectionQuality) *
+    clamp01(input.sourceAgreement);
+  return Math.round(clamp01(raw) * 100);
+}
+
+function clamp01(v: number): number {
+  if (Number.isNaN(v)) return 0;
+  return Math.max(0, Math.min(1, v));
 }
 
 function calculateAverageCoverage(categories: ScoreCategory[]): number {
