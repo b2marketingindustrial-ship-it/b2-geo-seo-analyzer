@@ -6,6 +6,9 @@ import { AppModule } from './app.module';
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
 
+  // Garante desconexão limpa do Prisma no shutdown (SIGTERM/SIGINT)
+  app.enableShutdownHooks();
+
   app.enableCors({
     origin: process.env.CORS_ALLOWED_ORIGINS?.split(',') ?? ['http://localhost:3000'],
     credentials: true,

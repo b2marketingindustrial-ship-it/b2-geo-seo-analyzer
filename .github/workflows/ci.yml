@@ -52,6 +52,16 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Prisma migrate deploy
+        run: pnpm --filter @b2/api exec prisma migrate deploy
+        env:
+          DATABASE_URL: postgresql://b2_geo:b2_geo_ci@localhost:5432/b2_geo_seo
+
+      - name: Prisma seed
+        run: pnpm --filter @b2/api db:seed
+        env:
+          DATABASE_URL: postgresql://b2_geo:b2_geo_ci@localhost:5432/b2_geo_seo
+
       - name: TypeScript check
         run: pnpm typecheck
 
