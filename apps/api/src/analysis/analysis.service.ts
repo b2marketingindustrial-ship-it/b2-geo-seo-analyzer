@@ -50,8 +50,11 @@ export class AnalysisService {
     private readonly aiSemantic: AISemanticService,
   ) {}
 
-  async create(dto: { projectId: string; type: string; url: string; source: string }) {
-    const { organizationId, projectId, userId } = await this.ensureContext(dto.projectId);
+  async create(
+    dto: { projectId?: string; type: string; url: string; source: string },
+    auth?: { organizationId: string; userId: string },
+  ) {
+    const { organizationId, projectId, userId } = await this.resolveContext(dto.projectId, auth);
     const urlId = await this.ensureUrl(projectId, dto.url);
 
     const run = await this.prisma.analysisRun.create({
@@ -205,32 +208,52 @@ export class AnalysisService {
     }
   }
 
-  /** Garante organização/usuário/projeto padrão (auth ainda é stub — Fase 3 substitui). */
-  private async ensureContext(requestedProjectId?: string): Promise<{ organizationId: string; projectId: string; userId: string }> {
-    const org = await this.prisma.organization.upsert({
-      where: { slug: 'demo' }, update: {},
-      create: { name: 'Organização Demo', slug: 'demo' },
-    });
-    const user = await this.prisma.user.upsert({
-      where: { email: 'demo@b2geoseo.local' }, update: {},
-      create: { email: 'demo@b2geoseo.local', name: 'Usuário Demo' },
-    });
-    await this.prisma.organizationMember.upsert({
-      where: { organizationId_userId: { organizationId: org.id, userId: user.id } }, update: {},
-      create: { organizationId: org.id, userId: user.id, role: 'owner' },
-    });
+  /**
+   * Resolve o contexto (organização/projeto/usuário) da análise.
+   *
+   * Com usuário autenticado, usa a organização do JWT e um projeto DENTRO dela
+   * (o solicitado, se pertencer à org; senão o primeiro/um novo). Sem auth
+   * (chamadas internas), recai no contexto demo — usado apenas em dev/seed.
+   */
+  private async resolveContext(
+    requestedProjectId: string | undefined,
+    auth?: { organizationId: string; userId: string },
+  ): Promise<{ organizationId: string; projectId: string; userId: string }> {
+    let organizationId: string;
+    let userId: string;
 
+    if (auth) {
+      organizationId = auth.organizationId;
+      userId = auth.userId;
+    } else {
+      const org = await this.prisma.organization.upsert({
+        where: { slug: 'demo' }, update: {},
+        create: { name: 'Organização Demo', slug: 'demo' },
+      });
+      const user = await this.prisma.user.upsert({
+        where: { email: 'demo@b2geoseo.local' }, update: {},
+        create: { email: 'demo@b2geoseo.local', name: 'Usuário Demo' },
+      });
+      await this.prisma.organizationMember.upsert({
+        where: { organizationId_userId: { organizationId: org.id, userId: user.id } }, update: {},
+        create: { organizationId: org.id, userId: user.id, role: 'owner' },
+      });
+      organizationId = org.id;
+      userId = user.id;
+    }
+
+    // Projeto solicitado só é aceito se pertencer à organização do usuário.
     let projectId: string | undefined;
     if (requestedProjectId && UUID_RE.test(requestedProjectId)) {
-      const found = await this.prisma.project.findUnique({ where: { id: requestedProjectId } });
+      const found = await this.prisma.project.findFirst({ where: { id: requestedProjectId, organizationId } });
       projectId = found?.id;
     }
     if (!projectId) {
-      let project = await this.prisma.project.findFirst({ where: { organizationId: org.id }, orderBy: { createdAt: 'asc' } });
-      project ??= await this.prisma.project.create({ data: { organizationId: org.id, name: 'Projeto Demo' } });
+      let project = await this.prisma.project.findFirst({ where: { organizationId }, orderBy: { createdAt: 'asc' } });
+      project ??= await this.prisma.project.create({ data: { organizationId, name: 'Projeto principal' } });
       projectId = project.id;
     }
-    return { organizationId: org.id, projectId, userId: user.id };
+    return { organizationId, projectId, userId };
   }
 
   /** Registra (ou atualiza) a URL analisada, deduplicada por hash dentro do projeto. */
@@ -769,9 +792,9 @@ export class AnalysisService {
     }
   }
 
-  async findById(id: string) {
+  async findById(id: string, organizationId: string) {
     if (!UUID_RE.test(id)) return null;
-    const run = await this.prisma.analysisRun.findUnique({ where: { id }, include: { scores: true } });
+    const run = await this.prisma.analysisRun.findFirst({ where: { id, organizationId }, include: { scores: true } });
     if (!run) return null;
     const url = run.urlId ? await this.prisma.url.findUnique({ where: { id: run.urlId } }) : null;
     const seo = run.scores.find((s) => s.scoreType === 'seo');
@@ -787,9 +810,9 @@ export class AnalysisService {
     };
   }
 
-  async getFindings(id: string, filters?: { severity?: string; category?: string }) {
+  async getFindings(id: string, organizationId: string, filters?: { severity?: string; category?: string }) {
     if (!UUID_RE.test(id)) return [];
-    const where: Record<string, unknown> = { analysisRunId: id };
+    const where: Record<string, unknown> = { analysisRunId: id, organizationId };
     if (filters?.severity) where.severity = filters.severity;
     if (filters?.category) where.categoryKey = filters.category;
     const findings = await this.prisma.finding.findMany({ where, include: { evidences: true }, orderBy: { createdAt: 'asc' } });
@@ -803,8 +826,11 @@ export class AnalysisService {
     }));
   }
 
-  async getScores(id: string) {
+  async getScores(id: string, organizationId: string) {
     if (!UUID_RE.test(id)) return null;
+    // Garante que o run pertence à organização antes de expor scores.
+    const run = await this.prisma.analysisRun.findFirst({ where: { id, organizationId }, select: { id: true } });
+    if (!run) return null;
     const scores = await this.prisma.score.findMany({ where: { analysisRunId: id } });
     const seo = scores.find((s) => s.scoreType === 'seo');
     const geo = scores.find((s) => s.scoreType === 'geo');
@@ -814,8 +840,11 @@ export class AnalysisService {
     };
   }
 
-  async compare(id: string, baselineId: string): Promise<ScoreComparison | null> {
+  async compare(id: string, baselineId: string, organizationId: string): Promise<ScoreComparison | null> {
     if (!UUID_RE.test(id) || !UUID_RE.test(baselineId)) return null;
+    // Ambos os runs precisam pertencer à organização do solicitante.
+    const owned = await this.prisma.analysisRun.count({ where: { id: { in: [id, baselineId] }, organizationId } });
+    if (owned < 2) return null;
     const [current, baseline] = await Promise.all([
       this.prisma.score.findFirst({ where: { analysisRunId: id, scoreType: 'seo' } }),
       this.prisma.score.findFirst({ where: { analysisRunId: baselineId, scoreType: 'seo' } }),
@@ -834,18 +863,18 @@ export class AnalysisService {
     };
   }
 
-  async reanalyze(id: string) {
+  async reanalyze(id: string, auth: { organizationId: string; userId: string }) {
     if (!UUID_RE.test(id)) return null;
-    const run = await this.prisma.analysisRun.findUnique({ where: { id } });
+    const run = await this.prisma.analysisRun.findFirst({ where: { id, organizationId: auth.organizationId } });
     if (!run) return null;
     const url = run.urlId ? await this.prisma.url.findUnique({ where: { id: run.urlId } }) : null;
-    return this.create({ projectId: run.projectId, type: run.type, url: url?.normalizedUrl ?? '', source: 'api' });
+    return this.create({ projectId: run.projectId, type: run.type, url: url?.normalizedUrl ?? '', source: 'api' }, auth);
   }
 
-  async exportPdf(_id: string) { return { status: 'queued', message: 'Exportacao PDF enfileirada.' }; }
-
-  async seed() {
-    const result = await this.create({ projectId: '', type: 'page', url: 'https://demo.example.com', source: 'api' });
-    return { status: 'ok', data: result };
+  async exportPdf(id: string, organizationId: string) {
+    if (!UUID_RE.test(id)) return null;
+    const run = await this.prisma.analysisRun.findFirst({ where: { id, organizationId }, select: { id: true } });
+    if (!run) return null;
+    return { status: 'queued', message: 'Exportacao PDF enfileirada.' };
   }
 }

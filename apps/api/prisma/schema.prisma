@@ -37,6 +37,7 @@ model User {
   id          String   @id @default(uuid()) @db.Uuid
   email       String   @unique @db.VarChar(255)
   name        String?  @db.VarChar(255)
+  passwordHash String? @map("password_hash") @db.VarChar(255)
   status      String   @default("active") @db.VarChar(20)
   locale      String   @default("pt-BR") @db.VarChar(10)
   timezone    String   @default("America/Sao_Paulo") @db.VarChar(50)
