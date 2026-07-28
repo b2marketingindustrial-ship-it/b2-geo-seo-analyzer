@@ -69,6 +69,7 @@ O produto avalia uma página ou um domínio e responde a quatro perguntas:
 | [16_REFERENCIAS.md](16_REFERENCIAS.md) | Fontes oficiais e premissas técnicas |
 | [17_GUIA_DE_INICIO_DESENVOLVIMENTO.md](17_GUIA_DE_INICIO_DESENVOLVIMENTO.md) | Passos práticos para iniciar o código |
 | [18_STATUS_CONSOLIDACAO.md](18_STATUS_CONSOLIDACAO.md) | Status consolidado, validacoes locais e plano progressivo |
+| [19_STAGING_DEPLOY_MVP.md](19_STAGING_DEPLOY_MVP.md) | Staging, deploy em containers e smoke test do MVP |
 | [api/openapi.yaml](api/openapi.yaml) | Especificação inicial da API |
 | [database/schema.sql](database/schema.sql) | Esquema SQL inicial |
 | [extension/manifest.example.json](extension/manifest.example.json) | Manifesto de referência |

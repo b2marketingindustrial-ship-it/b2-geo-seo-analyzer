@@ -5,6 +5,7 @@ import { DatabaseModule } from './database/database.module';
 import { AnalysisModule } from './analysis/analysis.module';
 import { AuthModule } from './auth/auth.module';
 import { JwtAuthGuard, RolesGuard } from './auth/guards';
+import { HealthController } from './health.controller';
 
 @Module({
   imports: [
@@ -14,6 +15,7 @@ import { JwtAuthGuard, RolesGuard } from './auth/guards';
     AuthModule,
     AnalysisModule,
   ],
+  controllers: [HealthController],
   providers: [
     // Ordem importa: throttler → autenticação → autorização (RBAC).
     { provide: APP_GUARD, useClass: ThrottlerGuard },
