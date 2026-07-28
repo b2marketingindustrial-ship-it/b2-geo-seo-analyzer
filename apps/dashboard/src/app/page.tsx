@@ -73,21 +73,47 @@ interface AnalysisSummary {
   };
 }
 
-function scoreColor(score: number) {
-  if (score >= 80) return "#16803c";
-  if (score >= 50) return "#b26a00";
-  return "#b42318";
+function scoreClass(score: number) {
+  if (score >= 80) return "score-good";
+  if (score >= 50) return "score-mid";
+  return "score-low";
 }
 
-function statusColor(status: string) {
-  if (status === "PASS") return "#16803c";
-  if (status === "FAIL") return "#b42318";
-  if (status === "WARN") return "#b26a00";
-  return "#667085";
+function statusLabel(status: string) {
+  const labels: Record<string, string> = {
+    queued: "Na fila",
+    running: "Em análise",
+    completed: "Concluída",
+    failed: "Falhou",
+  };
+  return labels[status] ?? status;
+}
+
+function statusClass(status: string) {
+  if (status === "completed") return "status-pill status-completed";
+  if (status === "failed") return "status-pill status-failed";
+  return "status-pill";
+}
+
+function findingClass(status: string) {
+  if (status === "PASS") return "finding-card finding-pass";
+  if (status === "FAIL") return "finding-card finding-fail";
+  if (status === "WARN") return "finding-card finding-warn";
+  return "finding-card";
 }
 
 function priorityRank(priority: string) {
   return Number(priority.replace("P", "")) || 9;
+}
+
+function formatDate(value: string) {
+  return new Date(value).toLocaleString("pt-BR", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
 async function readApi<T>(path: string, token: string, init?: RequestInit): Promise<T> {
@@ -116,18 +142,24 @@ export default function HomePage() {
   const [auth, setAuth] = useState<AuthState | null>(null);
   const [email, setEmail] = useState("demo@b2geoseo.local");
   const [password, setPassword] = useState("b2geo-demo-2026");
-  const [name, setName] = useState("Usuario Demo");
-  const [organizationName, setOrganizationName] = useState("Organizacao Demo");
+  const [name, setName] = useState("Usuário Demo");
+  const [organizationName, setOrganizationName] = useState("Organização Demo");
   const [authMode, setAuthMode] = useState<"login" | "register">("register");
   const [url, setUrl] = useState("https://example.com");
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState("");
   const [error, setError] = useState("");
   const [result, setResult] = useState<AnalysisResult | null>(null);
   const [history, setHistory] = useState<AnalysisSummary[]>([]);
 
   useEffect(() => {
     const raw = window.localStorage.getItem("b2-dashboard-auth");
-    if (raw) setAuth(JSON.parse(raw));
+    if (!raw) return;
+
+    try {
+      setAuth(JSON.parse(raw) as AuthState);
+    } catch {
+      window.localStorage.removeItem("b2-dashboard-auth");
+    }
   }, []);
 
   useEffect(() => {
@@ -144,7 +176,7 @@ export default function HomePage() {
   }, [result]);
 
   async function handleAuth() {
-    setLoading(true);
+    setLoading("auth");
     setError("");
     try {
       const payload =
@@ -168,7 +200,7 @@ export default function HomePage() {
       setAuth(data);
       window.localStorage.setItem("b2-dashboard-auth", JSON.stringify(data));
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Falha na autenticacao";
+      const message = err instanceof Error ? err.message : "Falha na autenticação";
       if (authMode === "register" && message.toLowerCase().includes("cadastrado")) {
         setAuthMode("login");
         setError("Conta existente. Entre com a senha cadastrada.");
@@ -176,7 +208,7 @@ export default function HomePage() {
         setError(message);
       }
     } finally {
-      setLoading(false);
+      setLoading("");
     }
   }
 
@@ -184,6 +216,7 @@ export default function HomePage() {
     setAuth(null);
     setResult(null);
     setHistory([]);
+    setError("");
     window.localStorage.removeItem("b2-dashboard-auth");
   }
 
@@ -215,49 +248,54 @@ export default function HomePage() {
       detail = await loadAnalysis(id, token);
       await refreshHistory(token);
     }
+
+    if (detail.status === "failed") {
+      throw new Error("A análise falhou. Verifique a URL e tente novamente.");
+    }
+
+    if (detail.status !== "completed") {
+      throw new Error("A análise não terminou dentro do tempo limite.");
+    }
+
     return detail;
   }
 
   async function handleAnalyze() {
     if (!auth || !url.trim()) return;
-    setLoading(true);
+    setLoading("analyze");
     setError("");
 
     try {
-      const created = await readApi<{ id: string }>(
-        "/v1/analysis-runs",
-        auth.accessToken,
-        {
-          method: "POST",
-          body: JSON.stringify({ type: "page", url: url.trim(), source: "dashboard" }),
-        },
-      );
+      const created = await readApi<{ id: string }>("/v1/analysis-runs", auth.accessToken, {
+        method: "POST",
+        body: JSON.stringify({ type: "page", url: url.trim(), source: "dashboard" }),
+      });
 
       await waitForAnalysis(created.id, auth.accessToken);
       await refreshHistory(auth.accessToken);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Erro ao analisar a URL");
     } finally {
-      setLoading(false);
+      setLoading("");
     }
   }
 
   async function handleSelectAnalysis(id: string) {
     if (!auth) return;
-    setLoading(true);
+    setLoading(`select:${id}`);
     setError("");
     try {
       await loadAnalysis(id, auth.accessToken);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Erro ao carregar analise");
+      setError(err instanceof Error ? err.message : "Erro ao carregar análise");
     } finally {
-      setLoading(false);
+      setLoading("");
     }
   }
 
   async function handleReanalyze(id: string) {
     if (!auth) return;
-    setLoading(true);
+    setLoading(`reanalyze:${id}`);
     setError("");
     try {
       const created = await readApi<{ id: string }>(`/v1/analysis-runs/${id}/reanalyze`, auth.accessToken, {
@@ -268,280 +306,352 @@ export default function HomePage() {
     } catch (err) {
       setError(err instanceof Error ? err.message : "Erro ao reanalisar");
     } finally {
-      setLoading(false);
+      setLoading("");
     }
   }
 
+  const busy = loading !== "";
+
   return (
-    <div style={{ display: "grid", gap: 20 }}>
-      <section style={{ display: "grid", gap: 16 }}>
-        <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "center" }}>
-          <div>
-            <h2 style={{ fontSize: 22, margin: 0 }}>Painel de analise</h2>
-            {auth && (
-              <p style={{ margin: "4px 0 0", color: "#667085", fontSize: 14 }}>
-                {auth.user.email} · {auth.user.role}
-              </p>
-            )}
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="topbar-inner">
+          <div className="brand">
+            <h1 className="brand-title">B2 GEO/SEO Analyzer</h1>
+            <span className="brand-subtitle">Auditoria operacional de SEO e visibilidade em IA</span>
           </div>
           {auth && (
-            <button type="button" onClick={handleLogout} style={secondaryButton}>
-              Sair
-            </button>
+            <div className="user-chip">
+              <div className="user-meta">
+                <strong>{auth.user.email}</strong>
+                <small>{auth.user.role}</small>
+              </div>
+              <button type="button" onClick={handleLogout} className="button button-secondary">
+                Sair
+              </button>
+            </div>
           )}
         </div>
+      </header>
 
+      <main className="page">
         {!auth ? (
-          <div style={panel}>
-            <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
-              <button
-                type="button"
-                onClick={() => setAuthMode("register")}
-                style={authMode === "register" ? primaryButton : secondaryButton}
-              >
-                Criar acesso
-              </button>
-              <button
-                type="button"
-                onClick={() => setAuthMode("login")}
-                style={authMode === "login" ? primaryButton : secondaryButton}
-              >
-                Entrar
-              </button>
-            </div>
-
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
-              <label style={fieldLabel}>
-                E-mail
-                <input value={email} onChange={(e) => setEmail(e.target.value)} style={inputStyle} />
-              </label>
-              <label style={fieldLabel}>
-                Senha
-                <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} style={inputStyle} />
-              </label>
-              {authMode === "register" && (
-                <>
-                  <label style={fieldLabel}>
-                    Nome
-                    <input value={name} onChange={(e) => setName(e.target.value)} style={inputStyle} />
-                  </label>
-                  <label style={fieldLabel}>
-                    Organizacao
-                    <input value={organizationName} onChange={(e) => setOrganizationName(e.target.value)} style={inputStyle} />
-                  </label>
-                </>
-              )}
-            </div>
-
-            <button type="button" onClick={handleAuth} disabled={loading} style={{ ...primaryButton, marginTop: 16 }}>
-              {loading ? "Processando..." : authMode === "register" ? "Criar e entrar" : "Entrar"}
-            </button>
-          </div>
+          <AuthPanel
+            authMode={authMode}
+            busy={busy}
+            email={email}
+            name={name}
+            organizationName={organizationName}
+            password={password}
+            setAuthMode={setAuthMode}
+            setEmail={setEmail}
+            setName={setName}
+            setOrganizationName={setOrganizationName}
+            setPassword={setPassword}
+            onSubmit={handleAuth}
+          />
         ) : (
-          <div style={panel}>
-            <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) auto", gap: 12 }}>
+          <section className="panel">
+            <div className="panel-header">
+              <div>
+                <span className="kicker">Nova análise</span>
+                <h2 className="h2">Avalie uma URL</h2>
+                <p className="copy">A análise roda em fila, atualiza o progresso automaticamente e gera findings e plano de ação.</p>
+              </div>
+              {loading === "analyze" && <span className="loading-note">Processando...</span>}
+            </div>
+            <div className="url-form">
               <input
+                aria-label="URL para análise"
+                className="input"
                 type="url"
                 value={url}
                 onChange={(event) => setUrl(event.target.value)}
-                onKeyDown={(event) => event.key === "Enter" && handleAnalyze()}
+                onKeyDown={(event) => event.key === "Enter" && void handleAnalyze()}
                 placeholder="https://exemplo.com"
-                style={inputStyle}
               />
-              <button type="button" onClick={handleAnalyze} disabled={loading} style={primaryButton}>
-                {loading ? "Analisando..." : "Analisar"}
+              <button type="button" onClick={handleAnalyze} disabled={busy || !url.trim()} className="button button-primary">
+                {loading === "analyze" ? "Analisando" : "Analisar"}
               </button>
             </div>
-          </div>
+          </section>
         )}
 
-        {error && (
-          <div style={{ border: "1px solid #fecdca", background: "#fffbfa", color: "#b42318", borderRadius: 8, padding: 12 }}>
-            {error}
-          </div>
-        )}
-      </section>
+        {error && <div className="alert">{error}</div>}
 
-      {auth && (
-        <section style={panel}>
-          <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "center", marginBottom: 12 }}>
-            <h3 style={sectionTitle}>Analises recentes</h3>
-            <button type="button" onClick={() => refreshHistory(auth.accessToken)} disabled={loading} style={secondaryButton}>
-              Atualizar
+        {auth && (
+          <HistoryPanel
+            busy={busy}
+            history={history}
+            loading={loading}
+            onRefresh={() => refreshHistory(auth.accessToken)}
+            onReanalyze={handleReanalyze}
+            onSelect={handleSelectAnalysis}
+          />
+        )}
+
+        {result && <ResultPanel prioritizedFindings={prioritizedFindings} result={result} />}
+      </main>
+    </div>
+  );
+}
+
+function AuthPanel({
+  authMode,
+  busy,
+  email,
+  name,
+  organizationName,
+  password,
+  setAuthMode,
+  setEmail,
+  setName,
+  setOrganizationName,
+  setPassword,
+  onSubmit,
+}: {
+  authMode: "login" | "register";
+  busy: boolean;
+  email: string;
+  name: string;
+  organizationName: string;
+  password: string;
+  setAuthMode: (mode: "login" | "register") => void;
+  setEmail: (value: string) => void;
+  setName: (value: string) => void;
+  setOrganizationName: (value: string) => void;
+  setPassword: (value: string) => void;
+  onSubmit: () => void;
+}) {
+  return (
+    <section className="auth-grid">
+      <div className="intro-panel">
+        <span className="kicker">MVP funcional</span>
+        <h2 className="h2">Diagnóstico de presença orgânica e generativa</h2>
+        <p className="copy">
+          Use este painel para criar análises, acompanhar processamento assíncrono e priorizar ações com maior ganho esperado.
+        </p>
+        <ul className="intro-list">
+          <li>SEO Score e GEO Readiness consolidados por execução.</li>
+          <li>Findings priorizados por impacto e severidade.</li>
+          <li>Plano de ação pronto para revisão operacional.</li>
+        </ul>
+      </div>
+
+      <div className="panel stack">
+        <div className="section-header">
+          <div>
+            <span className="kicker">Acesso</span>
+            <h2 className="h2">{authMode === "register" ? "Criar conta" : "Entrar"}</h2>
+          </div>
+          <div className="segmented">
+            <button
+              type="button"
+              onClick={() => setAuthMode("register")}
+              className={`button ${authMode === "register" ? "button-primary" : "button-ghost"}`}
+            >
+              Criar
+            </button>
+            <button
+              type="button"
+              onClick={() => setAuthMode("login")}
+              className={`button ${authMode === "login" ? "button-primary" : "button-ghost"}`}
+            >
+              Entrar
             </button>
           </div>
-          <div style={{ display: "grid", gap: 8 }}>
-            {history.map((item) => (
-              <article
-                key={item.id}
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "minmax(0, 1fr) auto",
-                  gap: 12,
-                  alignItems: "center",
-                  border: "1px solid #eaecf0",
-                  borderRadius: 8,
-                  padding: 12,
-                }}
+        </div>
+
+        <div className="form-grid">
+          <label className="field">
+            E-mail
+            <input className="input" value={email} onChange={(event) => setEmail(event.target.value)} />
+          </label>
+          <label className="field">
+            Senha
+            <input className="input" type="password" value={password} onChange={(event) => setPassword(event.target.value)} />
+          </label>
+          {authMode === "register" && (
+            <>
+              <label className="field">
+                Nome
+                <input className="input" value={name} onChange={(event) => setName(event.target.value)} />
+              </label>
+              <label className="field">
+                Organização
+                <input className="input" value={organizationName} onChange={(event) => setOrganizationName(event.target.value)} />
+              </label>
+            </>
+          )}
+        </div>
+
+        <button type="button" onClick={onSubmit} disabled={busy} className="button button-primary">
+          {busy ? "Processando" : authMode === "register" ? "Criar e entrar" : "Entrar"}
+        </button>
+      </div>
+    </section>
+  );
+}
+
+function HistoryPanel({
+  busy,
+  history,
+  loading,
+  onRefresh,
+  onReanalyze,
+  onSelect,
+}: {
+  busy: boolean;
+  history: AnalysisSummary[];
+  loading: string;
+  onRefresh: () => void;
+  onReanalyze: (id: string) => void;
+  onSelect: (id: string) => void;
+}) {
+  return (
+    <section className="panel">
+      <div className="section-header">
+        <div>
+          <span className="kicker">Histórico</span>
+          <h2 className="h3">Análises recentes</h2>
+        </div>
+        <button type="button" onClick={onRefresh} disabled={busy} className="button button-secondary">
+          Atualizar
+        </button>
+      </div>
+
+      <div className="history-list">
+        {history.map((item) => (
+          <article className="history-card" key={item.id}>
+            <button type="button" onClick={() => onSelect(item.id)} className="history-button">
+              <strong className="truncate">{item.url ?? item.id}</strong>
+              <small className="muted-line">
+                {formatDate(item.createdAt)} | {statusLabel(item.status)} | SEO {item.scores.seo?.score ?? "-"} | GEO{" "}
+                {item.scores.geo?.score ?? "-"}
+              </small>
+            </button>
+            <div className="item-row">
+              <span className={statusClass(item.status)}>{statusLabel(item.status)}</span>
+              <button
+                type="button"
+                onClick={() => onReanalyze(item.id)}
+                disabled={busy || item.status !== "completed"}
+                className="button button-secondary"
               >
-                <button
-                  type="button"
-                  onClick={() => handleSelectAnalysis(item.id)}
-                  style={{
-                    border: 0,
-                    background: "transparent",
-                    color: "#101828",
-                    cursor: "pointer",
-                    minWidth: 0,
-                    padding: 0,
-                    textAlign: "left",
-                  }}
-                >
-                  <strong style={{ display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {item.url ?? item.id}
-                  </strong>
-                  <small style={{ color: "#667085" }}>
-                    {new Date(item.createdAt).toLocaleString("pt-BR")} · {item.status} · SEO {item.scores.seo?.score ?? "-"} · GEO {item.scores.geo?.score ?? "-"}
-                  </small>
-                </button>
-                <button type="button" onClick={() => handleReanalyze(item.id)} disabled={loading || item.status !== "completed"} style={secondaryButton}>
-                  Reanalisar
-                </button>
+                {loading === `reanalyze:${item.id}` ? "Rodando" : "Reanalisar"}
+              </button>
+            </div>
+          </article>
+        ))}
+        {history.length === 0 && (
+          <div className="empty-state">
+            <strong>Nenhuma análise criada ainda.</strong>
+            <span>Envie uma URL para iniciar o primeiro diagnóstico.</span>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function ResultPanel({ prioritizedFindings, result }: { prioritizedFindings: Finding[]; result: AnalysisResult }) {
+  return (
+    <section className="result-stack">
+      <div className="result-header">
+        <div>
+          <span className="kicker">Resultado</span>
+          <h2 className="h2">{result.url ?? result.id}</h2>
+        </div>
+        <span className={statusClass(result.status)}>{statusLabel(result.status)}</span>
+      </div>
+
+      <div className="metrics-grid">
+        <ScoreCard label="SEO Score" score={result.scores.seo} />
+        <ScoreCard label="GEO Readiness" score={result.scores.geo} />
+        <div className="metric-card">
+          <strong>Progresso</strong>
+          <span className={`metric-value ${result.status === "failed" ? "score-low" : "score-good"}`}>{result.progress}%</span>
+          <div className="progress-track" aria-label={`Progresso ${result.progress}%`}>
+            <div className="progress-bar" style={{ width: `${Math.max(0, Math.min(result.progress, 100))}%` }} />
+          </div>
+          <small className="small-muted">{statusLabel(result.status)}</small>
+        </div>
+      </div>
+
+      <div className="results-grid">
+        <div className="panel">
+          <div className="section-header">
+            <div>
+              <span className="kicker">Prioridades</span>
+              <h3 className="h3">Findings principais</h3>
+            </div>
+            <span className="badge">{prioritizedFindings.length}</span>
+          </div>
+          <div className="history-list">
+            {prioritizedFindings.map((finding) => (
+              <article key={finding.ruleKey} className={findingClass(finding.status)}>
+                <div className="item-title">
+                  <strong>{finding.title}</strong>
+                  <span className="badge">{finding.priority}</span>
+                </div>
+                <p className="item-copy">{finding.explanation ?? finding.remediation ?? "Sem descrição adicional."}</p>
+                <small className="small-muted">
+                  {finding.status} | {finding.category} | ganho {finding.estimatedScoreGain}
+                </small>
               </article>
             ))}
-            {history.length === 0 && <p style={{ color: "#667085", margin: 0 }}>Nenhuma analise criada ainda.</p>}
-          </div>
-        </section>
-      )}
-
-      {result && (
-        <section style={{ display: "grid", gap: 16 }}>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
-            <ScoreCard label="SEO Score" score={result.scores.seo} />
-            <ScoreCard label="GEO Readiness" score={result.scores.geo} />
-            <div style={metricPanel}>
-              <strong>Status</strong>
-              <span style={{ color: result.status === "completed" ? "#16803c" : "#b26a00", fontSize: 28, fontWeight: 800 }}>
-                {result.status}
-              </span>
-              <small>{result.progress}% · {result.url}</small>
-            </div>
-          </div>
-
-          <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.2fr) minmax(280px, 0.8fr)", gap: 16 }}>
-            <div style={panel}>
-              <h3 style={sectionTitle}>Findings prioritarios</h3>
-              <div style={{ display: "grid", gap: 8 }}>
-                {prioritizedFindings.map((finding) => (
-                  <article key={finding.ruleKey} style={{ border: "1px solid #eaecf0", borderLeft: `4px solid ${statusColor(finding.status)}`, borderRadius: 8, padding: 12 }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                      <strong>{finding.title}</strong>
-                      <span style={badge}>{finding.priority}</span>
-                    </div>
-                    <p style={{ margin: "6px 0", color: "#475467", fontSize: 14 }}>{finding.explanation ?? finding.remediation}</p>
-                    <small style={{ color: "#667085" }}>{finding.status} · {finding.category} · ganho {finding.estimatedScoreGain}</small>
-                  </article>
-                ))}
-                {prioritizedFindings.length === 0 && <p style={{ color: "#667085", margin: 0 }}>Nenhum finding pendente relevante.</p>}
+            {prioritizedFindings.length === 0 && (
+              <div className="empty-state">
+                <strong>Nenhum finding pendente relevante.</strong>
+                <span>Quando houver falhas ou alertas, eles aparecerão priorizados aqui.</span>
               </div>
-            </div>
-
-            <div style={panel}>
-              <h3 style={sectionTitle}>Plano de acao</h3>
-              <div style={{ display: "grid", gap: 8 }}>
-                {result.actionItems.slice(0, 8).map((item) => (
-                  <article key={item.id} style={{ border: "1px solid #eaecf0", borderRadius: 8, padding: 12 }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                      <strong>{item.title}</strong>
-                      <span style={badge}>{item.priority}</span>
-                    </div>
-                    <small style={{ color: "#667085" }}>
-                      {item.discipline} · impacto {item.impact} · esforco {item.effort} · ganho {item.estimatedScoreGain}
-                    </small>
-                  </article>
-                ))}
-                {result.actionItems.length === 0 && <p style={{ color: "#667085", margin: 0 }}>Nenhuma acao gerada.</p>}
-              </div>
-            </div>
+            )}
           </div>
-        </section>
-      )}
-    </div>
+        </div>
+
+        <div className="panel">
+          <div className="section-header">
+            <div>
+              <span className="kicker">Execução</span>
+              <h3 className="h3">Plano de ação</h3>
+            </div>
+            <span className="badge">{result.actionItems.length}</span>
+          </div>
+          <div className="history-list">
+            {result.actionItems.slice(0, 8).map((item) => (
+              <article key={item.id} className="action-card">
+                <div className="item-title">
+                  <strong>{item.title}</strong>
+                  <span className="badge">{item.priority}</span>
+                </div>
+                {item.description && <p className="item-copy">{item.description}</p>}
+                <small className="small-muted">
+                  {item.discipline} | impacto {item.impact} | esforço {item.effort} | ganho {item.estimatedScoreGain}
+                </small>
+              </article>
+            ))}
+            {result.actionItems.length === 0 && (
+              <div className="empty-state">
+                <strong>Nenhuma ação gerada.</strong>
+                <span>O plano aparece depois que a análise é concluída.</span>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </section>
   );
 }
 
 function ScoreCard({ label, score }: { label: string; score: ScoreSummary | null }) {
   const value = score?.score ?? 0;
   return (
-    <div style={metricPanel}>
+    <div className="metric-card">
       <strong>{label}</strong>
-      <span style={{ color: scoreColor(value), fontSize: 42, lineHeight: 1, fontWeight: 850 }}>{score ? value : "-"}</span>
-      <small>{score ? `cobertura ${Math.round(score.coverage * 100)}% · confianca ${score.confidence}%` : "sem resultado"}</small>
+      <span className={`metric-value ${scoreClass(value)}`}>{score ? value : "-"}</span>
+      <small className="small-muted">
+        {score ? `cobertura ${Math.round(score.coverage * 100)}% | confiança ${score.confidence}%` : "sem resultado"}
+      </small>
     </div>
   );
 }
-
-const panel: React.CSSProperties = {
-  background: "#fff",
-  border: "1px solid #eaecf0",
-  borderRadius: 8,
-  padding: 16,
-};
-
-const metricPanel: React.CSSProperties = {
-  ...panel,
-  display: "grid",
-  gap: 8,
-  minHeight: 132,
-};
-
-const sectionTitle: React.CSSProperties = {
-  fontSize: 16,
-  margin: "0 0 12px",
-};
-
-const fieldLabel: React.CSSProperties = {
-  display: "grid",
-  gap: 6,
-  color: "#344054",
-  fontSize: 13,
-  fontWeight: 650,
-};
-
-const inputStyle: React.CSSProperties = {
-  minWidth: 0,
-  border: "1px solid #d0d5dd",
-  borderRadius: 8,
-  padding: "10px 12px",
-  fontSize: 15,
-};
-
-const primaryButton: React.CSSProperties = {
-  border: "1px solid #1a1a2e",
-  borderRadius: 8,
-  background: "#1a1a2e",
-  color: "#fff",
-  cursor: "pointer",
-  fontWeight: 750,
-  padding: "10px 14px",
-};
-
-const secondaryButton: React.CSSProperties = {
-  border: "1px solid #d0d5dd",
-  borderRadius: 8,
-  background: "#fff",
-  color: "#344054",
-  cursor: "pointer",
-  fontWeight: 700,
-  padding: "10px 14px",
-};
-
-const badge: React.CSSProperties = {
-  alignSelf: "flex-start",
-  background: "#eef4ff",
-  borderRadius: 6,
-  color: "#3538cd",
-  fontSize: 12,
-  fontWeight: 800,
-  padding: "2px 8px",
-};
