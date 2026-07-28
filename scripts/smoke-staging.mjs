@@ -56,6 +56,8 @@ async function main() {
     method: 'POST',
     headers: { authorization: `Bearer ${auth.accessToken}` },
     body: JSON.stringify({
+      type: 'page',
+      source: 'api',
       url: 'https://example.com',
       modules: ['seo', 'geo'],
     }),
