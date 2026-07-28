@@ -13,8 +13,13 @@ export class AnalysisQueueProcessor implements OnModuleInit, OnModuleDestroy {
   constructor(private readonly analysisService: AnalysisService) {}
 
   onModuleInit() {
+    if (process.env['ANALYSIS_PROCESSOR_ENABLED'] === 'false') {
+      this.logger.log('Processor de analise desabilitado neste processo.');
+      return;
+    }
+
     if (process.env['ANALYSIS_QUEUE_ENABLED'] === 'false' || !this.connection) {
-      this.logger.log('Fila de analise desabilitada; API usara processamento inline.');
+      this.logger.log('Fila de analise desabilitada; processamento inline sera usado pela API.');
       return;
     }
 

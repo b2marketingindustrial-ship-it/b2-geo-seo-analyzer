@@ -6,6 +6,7 @@ escolher um provedor definitivo.
 ## Escopo
 
 - API NestJS em container.
+- Worker de analise em container dedicado.
 - Dashboard Next.js em container.
 - PostgreSQL, Redis e MinIO via Docker Compose.
 - Migracoes Prisma no boot da API.
@@ -13,8 +14,8 @@ escolher um provedor definitivo.
 - Fila BullMQ/Redis para analises `queued -> running -> completed`.
 - Smoke test de cadastro, login implicito, criacao de analise e leitura do run.
 
-O processor BullMQ roda junto da API neste baseline. A extracao para um
-container dedicado de worker fica como proxima evolucao operacional.
+No staging, a API apenas cria/enfileira analises. O servico `worker-analysis`
+consome a fila BullMQ e atualiza o banco.
 
 ## Preparacao
 

@@ -14,7 +14,7 @@
     "docker:staging:build": "docker compose --env-file .env.staging -f infrastructure/docker/docker-compose.staging.yml build",
     "docker:staging:up": "docker compose --env-file .env.staging -f infrastructure/docker/docker-compose.staging.yml up -d",
     "docker:staging:down": "docker compose --env-file .env.staging -f infrastructure/docker/docker-compose.staging.yml down",
-    "docker:staging:logs": "docker compose --env-file .env.staging -f infrastructure/docker/docker-compose.staging.yml logs -f api dashboard",
+    "docker:staging:logs": "docker compose --env-file .env.staging -f infrastructure/docker/docker-compose.staging.yml logs -f api worker-analysis dashboard",
     "db:migrate": "turbo db:migrate",
     "db:seed": "turbo db:seed",
     "extension:build": "turbo extension:build",
