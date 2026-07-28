@@ -810,6 +810,40 @@ export class AnalysisService {
     };
   }
 
+  async listRecent(organizationId: string, limit = 10) {
+    const take = Math.max(1, Math.min(50, Math.floor(limit)));
+    const runs = await this.prisma.analysisRun.findMany({
+      where: { organizationId },
+      include: { scores: true },
+      orderBy: { createdAt: 'desc' },
+      take,
+    });
+    const urlIds = runs.map((run) => run.urlId).filter((id): id is string => Boolean(id));
+    const urls = urlIds.length > 0
+      ? await this.prisma.url.findMany({ where: { id: { in: urlIds } } })
+      : [];
+    const urlById = new Map(urls.map((url) => [url.id, url.normalizedUrl]));
+
+    return runs.map((run) => {
+      const seo = run.scores.find((s) => s.scoreType === 'seo');
+      const geo = run.scores.find((s) => s.scoreType === 'geo');
+      return {
+        id: run.id,
+        projectId: run.projectId,
+        type: run.type,
+        source: run.source,
+        url: run.urlId ? (urlById.get(run.urlId) ?? null) : null,
+        status: run.status,
+        progress: run.progress,
+        scores: {
+          seo: seo ? { score: seo.score, coverage: seo.coverage, confidence: seo.confidence } : null,
+          geo: geo ? { score: geo.score, coverage: geo.coverage, confidence: geo.confidence } : null,
+        },
+        createdAt: run.createdAt.toISOString(),
+      };
+    });
+  }
+
   async getFindings(id: string, organizationId: string, filters?: { severity?: string; category?: string }) {
     if (!UUID_RE.test(id)) return [];
     const where: Record<string, unknown> = { analysisRunId: id, organizationId };
@@ -838,6 +872,43 @@ export class AnalysisService {
       seo: seo ? { score: seo.score, coverage: seo.coverage, confidence: seo.confidence } : null,
       geo: geo ? { score: geo.score, coverage: geo.coverage, confidence: geo.confidence } : null,
     };
+  }
+
+  async getActionItems(id: string, organizationId: string) {
+    if (!UUID_RE.test(id)) return [];
+    const run = await this.prisma.analysisRun.findFirst({
+      where: { id, organizationId },
+      select: { id: true },
+    });
+    if (!run) return [];
+
+    const plans = await this.prisma.actionPlan.findMany({
+      where: { sourceAnalysisRunId: id },
+      include: {
+        items: {
+          orderBy: [{ priority: 'asc' }, { manualOrder: 'asc' }],
+        },
+      },
+      orderBy: { generatedAt: 'desc' },
+    });
+
+    return plans.flatMap((plan) =>
+      plan.items.map((item) => ({
+        id: item.id,
+        actionPlanId: plan.id,
+        title: item.title,
+        description: item.description,
+        discipline: item.discipline,
+        priority: item.priority,
+        impact: item.impact,
+        effort: item.effort,
+        urgency: item.urgency,
+        confidence: item.confidence,
+        estimatedScoreGain: item.estimatedScoreGain,
+        status: item.status,
+        acceptanceCriteria: item.acceptanceCriteria,
+      })),
+    );
   }
 
   async compare(id: string, baselineId: string, organizationId: string): Promise<ScoreComparison | null> {

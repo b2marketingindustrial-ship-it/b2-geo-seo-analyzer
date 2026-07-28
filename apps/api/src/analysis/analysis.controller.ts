@@ -7,6 +7,11 @@ import { CreateAnalysisDto } from './dto/create-analysis.dto';
 export class AnalysisController {
   constructor(private readonly analysisService: AnalysisService) {}
 
+  @Get()
+  async listAnalyses(@CurrentUser() user: AuthUser, @Query('limit') limit?: string) {
+    return this.analysisService.listRecent(user.organizationId, limit ? Number(limit) : undefined);
+  }
+
   @Post()
   @Roles('editor') // editor+ pode disparar análises
   async createAnalysis(@Body() body: CreateAnalysisDto, @CurrentUser() user: AuthUser) {
@@ -26,6 +31,11 @@ export class AnalysisController {
     @Query('category') category?: string,
   ) {
     return this.analysisService.getFindings(id, user.organizationId, { severity, category });
+  }
+
+  @Get(':id/action-items')
+  async getActionItems(@Param('id') id: string, @CurrentUser() user: AuthUser) {
+    return this.analysisService.getActionItems(id, user.organizationId);
   }
 
   @Get(':id/scores')

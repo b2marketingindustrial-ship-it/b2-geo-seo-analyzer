@@ -8,6 +8,7 @@
  *
  * Execução: `pnpm --filter @b2/api db:seed`
  */
+import 'dotenv/config';
 import { existsSync, readFileSync } from 'fs';
 import { resolve } from 'path';
 import { PrismaPg } from '@prisma/adapter-pg';

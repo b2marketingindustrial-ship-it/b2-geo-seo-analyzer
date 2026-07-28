@@ -68,6 +68,7 @@ O produto avalia uma página ou um domínio e responde a quatro perguntas:
 | [15_DECISOES_E_RISCOS.md](15_DECISOES_E_RISCOS.md) | ADRs, riscos e mitigação |
 | [16_REFERENCIAS.md](16_REFERENCIAS.md) | Fontes oficiais e premissas técnicas |
 | [17_GUIA_DE_INICIO_DESENVOLVIMENTO.md](17_GUIA_DE_INICIO_DESENVOLVIMENTO.md) | Passos práticos para iniciar o código |
+| [18_STATUS_CONSOLIDACAO.md](18_STATUS_CONSOLIDACAO.md) | Status consolidado, validacoes locais e plano progressivo |
 | [api/openapi.yaml](api/openapi.yaml) | Especificação inicial da API |
 | [database/schema.sql](database/schema.sql) | Esquema SQL inicial |
 | [extension/manifest.example.json](extension/manifest.example.json) | Manifesto de referência |
@@ -193,4 +194,3 @@ O MVP será considerado funcional quando:
 A interface e os relatórios devem exibir:
 
 > As pontuações GEO e AI Visibility são indicadores proprietários de preparação e visibilidade observada. Não representam notas oficiais do Google, ChatGPT, Claude, Gemini ou de qualquer outro mecanismo, nem garantem indexação, citação, ranking ou recomendação.
-
