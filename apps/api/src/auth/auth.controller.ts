@@ -1,28 +1,32 @@
-import { Controller, Get, Post, Body, Req } from '@nestjs/common';
+import { Body, Controller, Get, Post } from '@nestjs/common';
 import { AuthService } from './auth.service';
+import { CurrentUser, Public, type AuthUser } from './decorators';
+import { LoginDto, RegisterDto } from './dto/auth.dto';
 
 @Controller('v1')
 export class AuthController {
   constructor(private readonly authService: AuthService) {}
 
-  @Get('me')
-  async me(@Req() req: any) {
-    // Stub: retorna usuário de sessão
-    return {
-      id: 'demo-user',
-      email: 'demo@b2geo.com',
-      name: 'Usuário Demo',
-      organizationId: 'demo-org',
-    };
+  @Public()
+  @Post('auth/register')
+  async register(@Body() body: RegisterDto) {
+    return this.authService.register(body);
   }
 
+  @Public()
   @Post('auth/login')
-  async login(@Body() body: { email: string; password: string }) {
-    return this.authService.login(body.email, body.password);
+  async login(@Body() body: LoginDto) {
+    return this.authService.login(body);
   }
 
   @Post('auth/logout')
   async logout() {
+    // JWT stateless: logout é responsabilidade do cliente (descartar o token).
     return { status: 'logged_out' };
+  }
+
+  @Get('me')
+  async me(@CurrentUser() user: AuthUser) {
+    return this.authService.me(user.userId);
   }
 }

@@ -31,11 +31,15 @@ export function calculateScore(input: ScoreCalculationInput): ScoreResult {
     calculateCategoryScore(cat, findings)
   );
 
-  // Somar weighted scores
-  const totalWeightedScore = categoryScores.reduce(
-    (sum, cat) => sum + cat.weightedScore,
-    0
-  );
+  // Score final = média ponderada APENAS sobre categorias efetivamente medidas
+  // (com pelo menos um finding aplicável). Categorias sem cobertura não são
+  // tratadas como "100 grátis" — seriam um viés que inflaria o score; em vez
+  // disso ficam de fora do score e reduzem a cobertura/confiança (sinal honesto).
+  const coveredCategories = categoryScores.filter((cat) => cat.applicablePoints > 0);
+  const coveredWeight = coveredCategories.reduce((sum, cat) => sum + cat.weight, 0);
+  const totalWeightedScore = coveredWeight > 0
+    ? coveredCategories.reduce((sum, cat) => sum + cat.score * cat.weight, 0) / coveredWeight
+    : 0;
 
   // Aplicar critical gates
   const activatedGates = applyCriticalGates(gates, findings);

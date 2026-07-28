@@ -1,8 +1,26 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { createHash } from 'crypto';
 import { loadRuleset, evaluateRule, calculateScore, generateActionItems, compareScores } from '@b2/scoring-engine';
 import { extractMetadata, extractHeadings, extractLinks, extractImages, extractSchemas, extractTextBlocks, parseRobotsTxt } from '@b2/analyzers';
 import type { NormalizedFacts, FindingEvaluation, ScoreResult, ActionItem, ScoreComparison, FindingState, Evidence } from '@b2/contracts';
 import { AISemanticService } from './ai-semantic.service';
+import { PrismaService } from '../database/prisma.service';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const EFFORT_LABELS: Record<string, number> = { baixo: 2, médio: 3, medio: 3, alto: 5 };
+
+/** Coage um número possivelmente ausente/NaN para um valor seguro. */
+function numOr(v: unknown, fallback: number): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+/** Normaliza esforço/impacto/urgência (número 1-5 ou rótulo textual) para SmallInt 1-5. */
+function coerceScale(v: unknown): number {
+  if (typeof v === 'number' && Number.isFinite(v)) return Math.max(1, Math.min(5, Math.round(v)));
+  if (typeof v === 'string') return EFFORT_LABELS[v.toLowerCase()] ?? 3;
+  return 3;
+}
 
 // ── AI Bot Definitions ──
 const AI_BOTS = [
@@ -17,63 +35,240 @@ const AI_BOTS = [
 let fetchHttp: ((url: string) => Promise<any>) | null = null;
 try { const crawler = require('@b2/worker-crawler'); fetchHttp = crawler.fetchHttp; Logger.log('🌐 Crawler HTTP real carregado'); } catch { Logger.warn('⚠️ Crawler indisponível'); }
 
-interface AnalysisRun {
-  id: string; projectId: string; type: string; url: string; source: string;
-  status: 'queued' | 'running' | 'completed'; facts: NormalizedFacts | null;
-  findings: FindingEvaluation[]; scores: { seo: ScoreResult | null; geo: ScoreResult | null };
-  actionItems: ActionItem[]; createdAt: string;
+interface ComputedAnalysis {
+  facts: NormalizedFacts;
+  findings: FindingEvaluation[];
+  seo: ScoreResult | null;
+  geo: ScoreResult | null;
+  actionItems: ActionItem[];
 }
 
 @Injectable()
 export class AnalysisService {
-  private runs = new Map<string, AnalysisRun>();
-  private aiSemantic = new AISemanticService();
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly aiSemantic: AISemanticService,
+  ) {}
 
-  async create(dto: { projectId: string; type: string; url: string; source: string }) {
-    const id = crypto.randomUUID();
-    const run: AnalysisRun = { id, projectId: dto.projectId, type: dto.type, url: dto.url, source: dto.source, status: 'running', facts: null, findings: [], scores: { seo: null, geo: null }, actionItems: [], createdAt: new Date().toISOString() };
-    this.runs.set(id, run);
-    await this.processAnalysis(run);
-    return { id, status: run.status, progress: 100, links: { self: `/v1/analysis-runs/${id}` } };
+  async create(
+    dto: { projectId?: string; type: string; url: string; source: string },
+    auth?: { organizationId: string; userId: string },
+  ) {
+    const { organizationId, projectId, userId } = await this.resolveContext(dto.projectId, auth);
+    const urlId = await this.ensureUrl(projectId, dto.url);
+
+    const run = await this.prisma.analysisRun.create({
+      data: {
+        organizationId, projectId, urlId,
+        type: dto.type || 'page',
+        source: dto.source || 'api',
+        status: 'running',
+        progress: 10,
+        startedAt: new Date(),
+        createdBy: userId,
+        requestedModules: ['seo', 'geo'],
+      },
+    });
+
+    try {
+      const computed = await this.computeAnalysis(dto.url);
+      await this.persistResults(run.id, organizationId, projectId, urlId, computed);
+      const primary = computed.seo ?? computed.geo;
+      await this.prisma.analysisRun.update({
+        where: { id: run.id },
+        data: {
+          status: 'completed', progress: 100, completedAt: new Date(),
+          coverage: primary?.coverage ?? 0,
+          confidence: primary?.confidence ?? 0,
+          completedModules: ['seo', 'geo'],
+          rulesetVersions: {
+            seo: computed.seo?.rulesetVersion ?? null,
+            geo: computed.geo?.rulesetVersion ?? null,
+          },
+        },
+      });
+      return { id: run.id, status: 'completed', progress: 100, links: { self: `/v1/analysis-runs/${run.id}` } };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Erro desconhecido';
+      Logger.error(`Falha na análise ${run.id}: ${message}`);
+      await this.prisma.analysisRun.update({
+        where: { id: run.id },
+        data: { status: 'failed', errorSummary: message.substring(0, 500), completedAt: new Date() },
+      });
+      return { id: run.id, status: 'failed', progress: 100, links: { self: `/v1/analysis-runs/${run.id}` } };
+    }
   }
 
-  private async processAnalysis(run: AnalysisRun) {
-    try {
-      const facts = await this.collectFactsAsync(run.url);
-      run.facts = facts;
+  /** Executa toda a análise (SEO + GEO) e devolve os resultados calculados, sem persistir. */
+  private async computeAnalysis(url: string): Promise<ComputedAnalysis> {
+    const facts = await this.collectFactsAsync(url);
 
-      // SEO
-      const seoRuleset = this.loadDefaultRuleset();
-      const seoFindings = seoRuleset.rules.map((rule) => evaluateRule(rule, facts, (r, f) => this.customEvaluator(r.key, f)));
-      run.scores.seo = calculateScore({ scoreType: 'seo', rulesetVersion: seoRuleset.version, categories: seoRuleset.categories.map((c) => ({ key: c.key, name: c.name, weight: c.weight, penaltyCap: c.penaltyCap, version: c.version })), findings: seoFindings, gates: seoRuleset.gates });
+    // SEO
+    const seoRuleset = this.loadDefaultRuleset();
+    const seoFindings = seoRuleset.rules.map((rule) => evaluateRule(rule, facts, (r, f) => this.customEvaluator(r.key, f)));
+    const seo = calculateScore({ scoreType: 'seo', rulesetVersion: seoRuleset.version, categories: seoRuleset.categories.map((c) => ({ key: c.key, name: c.name, weight: c.weight, penaltyCap: c.penaltyCap, version: c.version })), findings: seoFindings, gates: seoRuleset.gates });
 
-      // GEO — IA + bots + schema + visibility
-      const semanticCache = await this.preComputeSemantic(facts);
-      const geoRuleset = this.loadGeoRuleset();
-      let geoFindings = geoRuleset.rules.map((rule) => evaluateRule(rule, facts, (r, f) => this.geoEvaluator(r.key, f, semanticCache)));
+    // GEO — IA + bots + schema + visibility + infraestrutura
+    const semanticCache = await this.preComputeSemantic(facts);
+    const geoRuleset = this.loadGeoRuleset();
+    let geoFindings = geoRuleset.rules.map((rule) => evaluateRule(rule, facts, (r, f) => this.geoEvaluator(r.key, f, semanticCache)));
+    geoFindings = [...geoFindings, ...this.evaluateAiBots(facts)];
+    geoFindings = [...geoFindings, ...this.evaluateSpecificSchemas(facts)];
+    geoFindings = [...geoFindings, ...(await this.evaluateAiVisibility(facts))];
+    geoFindings = [...geoFindings, ...this.evaluateInfrastructure(facts)];
+    const geo = calculateScore({ scoreType: 'geo', rulesetVersion: geoRuleset.version, categories: geoRuleset.categories.map((c) => ({ key: c.key, name: c.name, weight: c.weight, penaltyCap: c.penaltyCap, version: c.version })), findings: geoFindings, gates: geoRuleset.gates });
 
-      // Adicionar findings de AI Bots (robots.txt)
-      const botFindings = this.evaluateAiBots(facts);
-      geoFindings = [...geoFindings, ...botFindings];
+    const findings = [...seoFindings, ...geoFindings];
+    const actionItems = generateActionItems(findings, 'pending');
+    return { facts, findings, seo, geo, actionItems };
+  }
 
-      // Adicionar findings de schemas específicos (FAQ, HowTo)
-      const schemaFindings = this.evaluateSpecificSchemas(facts);
-      geoFindings = [...geoFindings, ...schemaFindings];
+  // ──── Persistência ────
 
-      // AI Visibility — verificar se a marca é reconhecida por modelos de IA
-      const visibilityFindings = await this.evaluateAiVisibility(facts);
-      geoFindings = [...geoFindings, ...visibilityFindings];
+  private async persistResults(
+    runId: string, organizationId: string, projectId: string, urlId: string | null, computed: ComputedAnalysis,
+  ): Promise<void> {
+    // Snapshot dos fatos coletados
+    await this.prisma.pageSnapshot.create({
+      data: {
+        analysisRunId: runId, urlId,
+        captureSource: computed.facts.captureSource ?? 'backend_http',
+        finalUrl: computed.facts.url?.substring(0, 2048) ?? null,
+        httpStatus: computed.facts.http?.statusCode ?? null,
+        contentType: computed.facts.http?.contentType ?? null,
+        sourceHash: computed.facts.sourceHtmlHash ?? null,
+        renderedHash: computed.facts.renderedDomHash ?? null,
+        facts: computed.facts as any,
+      },
+    });
 
-      // Infraestrutura — HTTPS, sitemap, Lighthouse heurístico, performance
-      const infraFindings = this.evaluateInfrastructure(facts);
-      geoFindings = [...geoFindings, ...infraFindings];
+    // Findings + evidências (mapa ruleKey → id para ligar action items)
+    const ruleKeyToId = new Map<string, string>();
+    for (const f of computed.findings as any[]) {
+      const created = await this.prisma.finding.create({
+        data: {
+          organizationId, projectId, analysisRunId: runId, urlId,
+          ruleKey: f.ruleKey, ruleVersion: f.version ?? '1.0.0',
+          scoreType: f.scoreType ?? 'seo', categoryKey: f.categoryKey ?? 'general',
+          status: f.status, severity: f.severity ?? 'info', title: (f.title ?? f.ruleKey).substring(0, 500),
+          explanation: f.explanation ?? null,
+          impactText: f.impactText ?? null,
+          remediationText: f.remediationText ?? null,
+          acceptanceCriteria: f.acceptanceCriteria ?? null,
+          qualityRatio: numOr(f.qualityRatio, 0),
+          pointsAvailable: numOr(f.pointsAvailable, 0),
+          pointsEarned: numOr(f.pointsEarned, 0),
+          confidence: numOr(f.confidence, 0),
+          effort: coerceScale(f.effort),
+          priority: f.priority ?? 'P3',
+          causeGroup: f.causeGroup ?? null,
+          evidences: {
+            create: (f.evidences ?? []).map((ev: any) => ({
+              type: ev.type ?? 'OTHER', source: ev.source ?? null, selector: ev.selector ?? null,
+              excerpt: ev.excerpt ?? null, attributeName: ev.attributeName ?? null, attributeValue: ev.attributeValue ?? null,
+            })),
+          },
+        },
+      });
+      if (!ruleKeyToId.has(f.ruleKey)) ruleKeyToId.set(f.ruleKey, created.id);
+    }
 
-      run.scores.geo = calculateScore({ scoreType: 'geo', rulesetVersion: geoRuleset.version, categories: geoRuleset.categories.map((c) => ({ key: c.key, name: c.name, weight: c.weight, penaltyCap: c.penaltyCap, version: c.version })), findings: geoFindings, gates: geoRuleset.gates });
+    // Scores (SEO + GEO)
+    for (const s of [computed.seo, computed.geo]) {
+      if (!s) continue;
+      await this.prisma.score.create({
+        data: {
+          analysisRunId: runId, scoreType: s.scoreType, rulesetVersion: s.rulesetVersion,
+          score: s.score, coverage: s.coverage, confidence: s.confidence,
+          categories: s.categories as any, gates: s.gates as any,
+        },
+      });
+    }
 
-      run.findings = [...seoFindings, ...geoFindings];
-      run.actionItems = generateActionItems(run.findings, `plan-${run.id}`);
-      run.status = 'completed';
-    } catch (error) { console.error(error); run.status = 'completed'; }
+    // Plano de ação + itens
+    if (computed.actionItems.length > 0) {
+      const plan = await this.prisma.actionPlan.create({
+        data: { projectId, sourceAnalysisRunId: runId, name: 'Plano de ação', status: 'active' },
+      });
+      for (const [i, item] of computed.actionItems.entries()) {
+        await this.prisma.actionItem.create({
+          data: {
+            actionPlanId: plan.id,
+            findingId: ruleKeyToId.get(item.findingId ?? '') ?? null,
+            title: item.title.substring(0, 500), description: item.description ?? null,
+            discipline: item.discipline, priority: item.priority,
+            impact: coerceScale(item.impact), effort: coerceScale(item.effort), urgency: coerceScale(item.urgency),
+            confidence: numOr(item.confidence, 0.5),
+            estimatedScoreGain: numOr(item.estimatedScoreGain, 0),
+            acceptanceCriteria: item.acceptanceCriteria ?? null,
+            sourceType: item.sourceType ?? 'finding', manualOrder: i,
+          },
+        });
+      }
+    }
+  }
+
+  /**
+   * Resolve o contexto (organização/projeto/usuário) da análise.
+   *
+   * Com usuário autenticado, usa a organização do JWT e um projeto DENTRO dela
+   * (o solicitado, se pertencer à org; senão o primeiro/um novo). Sem auth
+   * (chamadas internas), recai no contexto demo — usado apenas em dev/seed.
+   */
+  private async resolveContext(
+    requestedProjectId: string | undefined,
+    auth?: { organizationId: string; userId: string },
+  ): Promise<{ organizationId: string; projectId: string; userId: string }> {
+    let organizationId: string;
+    let userId: string;
+
+    if (auth) {
+      organizationId = auth.organizationId;
+      userId = auth.userId;
+    } else {
+      const org = await this.prisma.organization.upsert({
+        where: { slug: 'demo' }, update: {},
+        create: { name: 'Organização Demo', slug: 'demo' },
+      });
+      const user = await this.prisma.user.upsert({
+        where: { email: 'demo@b2geoseo.local' }, update: {},
+        create: { email: 'demo@b2geoseo.local', name: 'Usuário Demo' },
+      });
+      await this.prisma.organizationMember.upsert({
+        where: { organizationId_userId: { organizationId: org.id, userId: user.id } }, update: {},
+        create: { organizationId: org.id, userId: user.id, role: 'owner' },
+      });
+      organizationId = org.id;
+      userId = user.id;
+    }
+
+    // Projeto solicitado só é aceito se pertencer à organização do usuário.
+    let projectId: string | undefined;
+    if (requestedProjectId && UUID_RE.test(requestedProjectId)) {
+      const found = await this.prisma.project.findFirst({ where: { id: requestedProjectId, organizationId } });
+      projectId = found?.id;
+    }
+    if (!projectId) {
+      let project = await this.prisma.project.findFirst({ where: { organizationId }, orderBy: { createdAt: 'asc' } });
+      project ??= await this.prisma.project.create({ data: { organizationId, name: 'Projeto principal' } });
+      projectId = project.id;
+    }
+    return { organizationId, projectId, userId };
+  }
+
+  /** Registra (ou atualiza) a URL analisada, deduplicada por hash dentro do projeto. */
+  private async ensureUrl(projectId: string, url: string): Promise<string> {
+    const normalized = (url ?? '').trim();
+    const urlHash = createHash('sha256').update(normalized).digest('hex');
+    const existing = await this.prisma.url.findUnique({ where: { projectId_urlHash: { projectId, urlHash } } });
+    if (existing) {
+      await this.prisma.url.update({ where: { id: existing.id }, data: { lastSeenAt: new Date() } });
+      return existing.id;
+    }
+    const created = await this.prisma.url.create({
+      data: { projectId, normalizedUrl: normalized.substring(0, 2048), urlHash },
+    });
+    return created.id;
   }
 
   // ── AI Bots evaluation via robots.txt ──
@@ -597,11 +792,160 @@ export class AnalysisService {
     }
   }
 
-  async findById(id: string) { const run = this.runs.get(id); if (!run) return null; return { id: run.id, projectId: run.projectId, type: run.type, url: run.url, status: run.status, progress: run.status === 'completed' ? 100 : 50, scores: run.scores, createdAt: run.createdAt }; }
-  async getFindings(id: string, filters?: { severity?: string; category?: string }) { const run = this.runs.get(id); if (!run) return []; let f = run.findings; if (filters?.severity) f = f.filter((x: any) => x.severity === filters.severity); if (filters?.category) f = f.filter((x: any) => x.categoryKey === filters.category); return f.map((x: any) => ({ ruleKey: x.ruleKey, scoreType: x.scoreType, category: x.categoryKey, status: x.status, severity: x.severity, title: x.title, explanation: x.explanation, remediation: x.remediationText ?? x.explanation, priority: x.priority, effort: x.effort, confidence: x.confidence, estimatedScoreGain: Math.round((x.pointsAvailable - x.pointsEarned) * 100) / 100, evidences: x.evidences ?? [], source: x.evidences?.[0]?.source ?? 'unknown' })); }
-  async getScores(id: string) { const run = this.runs.get(id); if (!run) return null; return { seo: run.scores.seo ? { score: run.scores.seo.score, coverage: run.scores.seo.coverage, confidence: run.scores.seo.confidence } : null, geo: run.scores.geo ? { score: run.scores.geo.score, coverage: run.scores.geo.coverage, confidence: run.scores.geo.confidence } : null }; }
-  async compare(id: string, baselineId: string) { const a = this.runs.get(id); const b = this.runs.get(baselineId); if (!a || !b || !a.scores.seo || !b.scores.seo) return null; return compareScores(b.scores.seo, a.scores.seo); }
-  async reanalyze(id: string) { const orig = this.runs.get(id); if (!orig) return null; return this.create({ projectId: orig.projectId, type: orig.type, url: orig.url, source: 'api' }); }
-  async exportPdf(id: string) { return { status: 'queued', message: 'Exportacao PDF enfileirada.' }; }
-  seed() { const f = this.collectFactsSync('https://demo.example.com'); const r = this.loadDefaultRuleset(); const fd = r.rules.map((rl: any) => evaluateRule(rl, f, (rk: any, ff: any) => this.customEvaluator(rk.key, ff))); const sr = calculateScore({ scoreType: 'seo', rulesetVersion: r.version, categories: r.categories.map((c: any) => ({ key: c.key, name: c.name, weight: c.weight, penaltyCap: c.penaltyCap, version: c.version })), findings: fd, gates: r.gates }); return { status: 'ok', data: { findings: fd.length, seoScore: sr.score } }; }
+  async findById(id: string, organizationId: string) {
+    if (!UUID_RE.test(id)) return null;
+    const run = await this.prisma.analysisRun.findFirst({ where: { id, organizationId }, include: { scores: true } });
+    if (!run) return null;
+    const url = run.urlId ? await this.prisma.url.findUnique({ where: { id: run.urlId } }) : null;
+    const seo = run.scores.find((s) => s.scoreType === 'seo');
+    const geo = run.scores.find((s) => s.scoreType === 'geo');
+    return {
+      id: run.id, projectId: run.projectId, type: run.type, url: url?.normalizedUrl ?? null,
+      status: run.status, progress: run.progress,
+      scores: {
+        seo: seo ? { score: seo.score, coverage: seo.coverage, confidence: seo.confidence } : null,
+        geo: geo ? { score: geo.score, coverage: geo.coverage, confidence: geo.confidence } : null,
+      },
+      createdAt: run.createdAt.toISOString(),
+    };
+  }
+
+  async listRecent(organizationId: string, limit = 10) {
+    const take = Math.max(1, Math.min(50, Math.floor(limit)));
+    const runs = await this.prisma.analysisRun.findMany({
+      where: { organizationId },
+      include: { scores: true },
+      orderBy: { createdAt: 'desc' },
+      take,
+    });
+    const urlIds = runs.map((run) => run.urlId).filter((id): id is string => Boolean(id));
+    const urls = urlIds.length > 0
+      ? await this.prisma.url.findMany({ where: { id: { in: urlIds } } })
+      : [];
+    const urlById = new Map(urls.map((url) => [url.id, url.normalizedUrl]));
+
+    return runs.map((run) => {
+      const seo = run.scores.find((s) => s.scoreType === 'seo');
+      const geo = run.scores.find((s) => s.scoreType === 'geo');
+      return {
+        id: run.id,
+        projectId: run.projectId,
+        type: run.type,
+        source: run.source,
+        url: run.urlId ? (urlById.get(run.urlId) ?? null) : null,
+        status: run.status,
+        progress: run.progress,
+        scores: {
+          seo: seo ? { score: seo.score, coverage: seo.coverage, confidence: seo.confidence } : null,
+          geo: geo ? { score: geo.score, coverage: geo.coverage, confidence: geo.confidence } : null,
+        },
+        createdAt: run.createdAt.toISOString(),
+      };
+    });
+  }
+
+  async getFindings(id: string, organizationId: string, filters?: { severity?: string; category?: string }) {
+    if (!UUID_RE.test(id)) return [];
+    const where: Record<string, unknown> = { analysisRunId: id, organizationId };
+    if (filters?.severity) where.severity = filters.severity;
+    if (filters?.category) where.categoryKey = filters.category;
+    const findings = await this.prisma.finding.findMany({ where, include: { evidences: true }, orderBy: { createdAt: 'asc' } });
+    return findings.map((x) => ({
+      ruleKey: x.ruleKey, scoreType: x.scoreType, category: x.categoryKey, status: x.status,
+      severity: x.severity, title: x.title, explanation: x.explanation,
+      remediation: x.remediationText ?? x.explanation, priority: x.priority, effort: x.effort, confidence: x.confidence,
+      estimatedScoreGain: Math.round((x.pointsAvailable - x.pointsEarned) * 100) / 100,
+      evidences: x.evidences.map((e) => ({ type: e.type, source: e.source, excerpt: e.excerpt })),
+      source: x.evidences[0]?.source ?? 'unknown',
+    }));
+  }
+
+  async getScores(id: string, organizationId: string) {
+    if (!UUID_RE.test(id)) return null;
+    // Garante que o run pertence à organização antes de expor scores.
+    const run = await this.prisma.analysisRun.findFirst({ where: { id, organizationId }, select: { id: true } });
+    if (!run) return null;
+    const scores = await this.prisma.score.findMany({ where: { analysisRunId: id } });
+    const seo = scores.find((s) => s.scoreType === 'seo');
+    const geo = scores.find((s) => s.scoreType === 'geo');
+    return {
+      seo: seo ? { score: seo.score, coverage: seo.coverage, confidence: seo.confidence } : null,
+      geo: geo ? { score: geo.score, coverage: geo.coverage, confidence: geo.confidence } : null,
+    };
+  }
+
+  async getActionItems(id: string, organizationId: string) {
+    if (!UUID_RE.test(id)) return [];
+    const run = await this.prisma.analysisRun.findFirst({
+      where: { id, organizationId },
+      select: { id: true },
+    });
+    if (!run) return [];
+
+    const plans = await this.prisma.actionPlan.findMany({
+      where: { sourceAnalysisRunId: id },
+      include: {
+        items: {
+          orderBy: [{ priority: 'asc' }, { manualOrder: 'asc' }],
+        },
+      },
+      orderBy: { generatedAt: 'desc' },
+    });
+
+    return plans.flatMap((plan) =>
+      plan.items.map((item) => ({
+        id: item.id,
+        actionPlanId: plan.id,
+        title: item.title,
+        description: item.description,
+        discipline: item.discipline,
+        priority: item.priority,
+        impact: item.impact,
+        effort: item.effort,
+        urgency: item.urgency,
+        confidence: item.confidence,
+        estimatedScoreGain: item.estimatedScoreGain,
+        status: item.status,
+        acceptanceCriteria: item.acceptanceCriteria,
+      })),
+    );
+  }
+
+  async compare(id: string, baselineId: string, organizationId: string): Promise<ScoreComparison | null> {
+    if (!UUID_RE.test(id) || !UUID_RE.test(baselineId)) return null;
+    // Ambos os runs precisam pertencer à organização do solicitante.
+    const owned = await this.prisma.analysisRun.count({ where: { id: { in: [id, baselineId] }, organizationId } });
+    if (owned < 2) return null;
+    const [current, baseline] = await Promise.all([
+      this.prisma.score.findFirst({ where: { analysisRunId: id, scoreType: 'seo' } }),
+      this.prisma.score.findFirst({ where: { analysisRunId: baselineId, scoreType: 'seo' } }),
+    ]);
+    if (!current || !baseline) return null;
+    return compareScores(this.toScoreResult(baseline), this.toScoreResult(current));
+  }
+
+  private toScoreResult(s: { scoreType: string; rulesetVersion: string; score: number; coverage: number; confidence: number; categories: unknown; gates: unknown; calculatedAt: Date }): ScoreResult {
+    return {
+      scoreType: s.scoreType as ScoreResult['scoreType'], rulesetVersion: s.rulesetVersion,
+      score: s.score, coverage: s.coverage, confidence: s.confidence,
+      categories: (s.categories ?? []) as ScoreResult['categories'],
+      gates: (s.gates ?? []) as ScoreResult['gates'],
+      calculatedAt: s.calculatedAt.toISOString(),
+    };
+  }
+
+  async reanalyze(id: string, auth: { organizationId: string; userId: string }) {
+    if (!UUID_RE.test(id)) return null;
+    const run = await this.prisma.analysisRun.findFirst({ where: { id, organizationId: auth.organizationId } });
+    if (!run) return null;
+    const url = run.urlId ? await this.prisma.url.findUnique({ where: { id: run.urlId } }) : null;
+    return this.create({ projectId: run.projectId, type: run.type, url: url?.normalizedUrl ?? '', source: 'api' }, auth);
+  }
+
+  async exportPdf(id: string, organizationId: string) {
+    if (!UUID_RE.test(id)) return null;
+    const run = await this.prisma.analysisRun.findFirst({ where: { id, organizationId }, select: { id: true } });
+    if (!run) return null;
+    return { status: 'queued', message: 'Exportacao PDF enfileirada.' };
+  }
 }

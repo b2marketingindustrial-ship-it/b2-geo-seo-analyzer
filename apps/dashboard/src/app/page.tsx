@@ -1,202 +1,526 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+
+const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001";
+
+interface AuthState {
+  accessToken: string;
+  user: {
+    email: string;
+    name: string | null;
+    organizationId: string;
+    role: string;
+  };
+}
+
+interface ScoreSummary {
+  score: number;
+  coverage: number;
+  confidence: number;
+}
+
+interface Finding {
+  ruleKey: string;
+  status: string;
+  category: string;
+  scoreType?: string;
+  severity: string;
+  title: string;
+  priority: string;
+  estimatedScoreGain: number;
+  explanation?: string;
+  remediation?: string;
+  evidences?: Array<{ type: string; source: string; excerpt: string }>;
+}
+
+interface ActionItem {
+  id: string;
+  title: string;
+  description: string | null;
+  discipline: string;
+  priority: string;
+  impact: number;
+  effort: number;
+  urgency: number;
+  estimatedScoreGain: number;
+  status: string;
+}
 
 interface AnalysisResult {
   id: string;
-  url: string;
+  url: string | null;
   status: string;
+  progress: number;
   scores: {
-    seo: { score: number; coverage: number; confidence: number } | null;
-    geo: { score: number; coverage: number; confidence: number } | null;
-  } | null;
-  findings?: Array<{
-    ruleKey: string;
-    status: string;
-    category: string;
-    scoreType?: string;
-    severity: string;
-    title: string;
-    priority: string;
-    estimatedScoreGain: number;
-    explanation?: string;
-    remediation?: string;
-    source?: string;
-    evidences?: Array<{ type: string; source: string; excerpt: string }>;
-  }>;
-  actionItems?: Array<{ title: string; priority: string; effort: string; estimatedScoreGain: number }>;
+    seo: ScoreSummary | null;
+    geo: ScoreSummary | null;
+  };
+  findings: Finding[];
+  actionItems: ActionItem[];
 }
 
-// ── Helpers ──
-
-function scoreColor(s: number) { return s >= 80 ? "#0a0" : s >= 50 ? "#f90" : "#e00"; }
-function statusBadge(status: string) {
-  const map: Record<string, string> = { PASS: "#0a0", FAIL: "#e00", WARN: "#f90", NOT_APPLICABLE: "#999", NOT_TESTED: "#666" };
-  return map[status] || "#999";
+interface AnalysisSummary {
+  id: string;
+  url: string | null;
+  status: string;
+  progress: number;
+  source: string;
+  createdAt: string;
+  scores: {
+    seo: ScoreSummary | null;
+    geo: ScoreSummary | null;
+  };
 }
-function severityBadge(severity: string) {
-  if (severity === "critical") return { bg: "#fee", color: "#c00", label: "CRÍTICO" };
-  if (severity === "high") return { bg: "#fec", color: "#960", label: "ALTO" };
-  if (severity === "medium") return { bg: "#eef", color: "#339", label: "MÉDIO" };
-  return { bg: "#eee", color: "#666", label: "BAIXO" };
+
+function scoreColor(score: number) {
+  if (score >= 80) return "#16803c";
+  if (score >= 50) return "#b26a00";
+  return "#b42318";
+}
+
+function statusColor(status: string) {
+  if (status === "PASS") return "#16803c";
+  if (status === "FAIL") return "#b42318";
+  if (status === "WARN") return "#b26a00";
+  return "#667085";
+}
+
+function priorityRank(priority: string) {
+  return Number(priority.replace("P", "")) || 9;
+}
+
+async function readApi<T>(path: string, token: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(`${API_URL}${path}`, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+      ...(init?.headers ?? {}),
+    },
+  });
+
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    const message = body?.message ?? body?.error ?? `HTTP ${response.status}`;
+    throw new Error(Array.isArray(message) ? message.join(", ") : message);
+  }
+  return body as T;
 }
 
 export default function HomePage() {
-  const [url, setUrl] = useState("");
+  const [auth, setAuth] = useState<AuthState | null>(null);
+  const [email, setEmail] = useState("demo@b2geoseo.local");
+  const [password, setPassword] = useState("b2geo-demo-2026");
+  const [name, setName] = useState("Usuario Demo");
+  const [organizationName, setOrganizationName] = useState("Organizacao Demo");
+  const [authMode, setAuthMode] = useState<"login" | "register">("register");
+  const [url, setUrl] = useState("https://example.com");
   const [loading, setLoading] = useState(false);
-  const [result, setResult] = useState<AnalysisResult | null>(null);
   const [error, setError] = useState("");
+  const [result, setResult] = useState<AnalysisResult | null>(null);
+  const [history, setHistory] = useState<AnalysisSummary[]>([]);
 
-  const handleAnalyze = async () => {
-    if (!url) return;
+  useEffect(() => {
+    const raw = window.localStorage.getItem("b2-dashboard-auth");
+    if (raw) setAuth(JSON.parse(raw));
+  }, []);
+
+  useEffect(() => {
+    if (auth) {
+      void refreshHistory(auth.accessToken);
+    }
+  }, [auth]);
+
+  const prioritizedFindings = useMemo(() => {
+    return [...(result?.findings ?? [])]
+      .filter((finding) => finding.status !== "PASS" && finding.status !== "NOT_APPLICABLE")
+      .sort((a, b) => priorityRank(a.priority) - priorityRank(b.priority))
+      .slice(0, 8);
+  }, [result]);
+
+  async function handleAuth() {
+    setLoading(true);
+    setError("");
+    try {
+      const payload =
+        authMode === "register"
+          ? { email, password, name, organizationName }
+          : { email, password };
+
+      const data = await fetch(`${API_URL}/v1/auth/${authMode}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }).then(async (response) => {
+        const body = await response.json().catch(() => null);
+        if (!response.ok) {
+          const message = body?.message ?? body?.error ?? `HTTP ${response.status}`;
+          throw new Error(Array.isArray(message) ? message.join(", ") : message);
+        }
+        return body as AuthState;
+      });
+
+      setAuth(data);
+      window.localStorage.setItem("b2-dashboard-auth", JSON.stringify(data));
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Falha na autenticacao";
+      if (authMode === "register" && message.toLowerCase().includes("cadastrado")) {
+        setAuthMode("login");
+        setError("Conta existente. Entre com a senha cadastrada.");
+      } else {
+        setError(message);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function handleLogout() {
+    setAuth(null);
+    setResult(null);
+    setHistory([]);
+    window.localStorage.removeItem("b2-dashboard-auth");
+  }
+
+  async function refreshHistory(token: string) {
+    const data = await readApi<AnalysisSummary[]>("/v1/analysis-runs?limit=10", token);
+    setHistory(data);
+  }
+
+  async function loadAnalysis(id: string, token: string) {
+    const [detail, findings, actionItems] = await Promise.all([
+      readApi<Omit<AnalysisResult, "findings" | "actionItems">>(`/v1/analysis-runs/${id}`, token),
+      readApi<Finding[]>(`/v1/analysis-runs/${id}/findings`, token),
+      readApi<ActionItem[]>(`/v1/analysis-runs/${id}/action-items`, token),
+    ]);
+    setResult({ ...detail, findings, actionItems });
+  }
+
+  async function handleAnalyze() {
+    if (!auth || !url.trim()) return;
     setLoading(true);
     setError("");
 
     try {
-      const res = await fetch("http://localhost:3001/v1/analysis-runs", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          projectId: "demo-project",
-          type: "page",
-          url,
-          source: "dashboard",
-        }),
-      });
-      const data = await res.json();
+      const created = await readApi<{ id: string }>(
+        "/v1/analysis-runs",
+        auth.accessToken,
+        {
+          method: "POST",
+          body: JSON.stringify({ type: "page", url: url.trim(), source: "dashboard" }),
+        },
+      );
 
-      // Aguardar processamento (MVP: síncrono)
-      const detailRes = await fetch(`http://localhost:3001/v1/analysis-runs/${data.id}`);
-      const detail = await detailRes.json();
-
-      // Buscar findings
-      const findingsRes = await fetch(`http://localhost:3001/v1/analysis-runs/${data.id}/findings`);
-      const findings = await findingsRes.json();
-
-      setResult({ ...detail, findings });
+      await loadAnalysis(created.id, auth.accessToken);
+      await refreshHistory(auth.accessToken);
     } catch (err) {
-      setError("Erro ao conectar com a API. Verifique se o backend está rodando na porta 3001.");
+      setError(err instanceof Error ? err.message : "Erro ao analisar a URL");
     } finally {
       setLoading(false);
     }
-  };
+  }
+
+  async function handleSelectAnalysis(id: string) {
+    if (!auth) return;
+    setLoading(true);
+    setError("");
+    try {
+      await loadAnalysis(id, auth.accessToken);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Erro ao carregar analise");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleReanalyze(id: string) {
+    if (!auth) return;
+    setLoading(true);
+    setError("");
+    try {
+      const created = await readApi<{ id: string }>(`/v1/analysis-runs/${id}/reanalyze`, auth.accessToken, {
+        method: "POST",
+      });
+      await loadAnalysis(created.id, auth.accessToken);
+      await refreshHistory(auth.accessToken);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Erro ao reanalisar");
+    } finally {
+      setLoading(false);
+    }
+  }
 
   return (
-    <div>
-      <section style={{ marginBottom: 32 }}>
-        <h2 style={{ fontSize: "1.5rem", marginBottom: 8 }}>Analisar Página</h2>
-        <p style={{ color: "#666", marginBottom: 16 }}>
-          Insira uma URL para obter o diagnóstico completo de SEO e GEO.
-        </p>
-        <div style={{ display: "flex", gap: 8 }}>
-          <input
-            type="url"
-            placeholder="https://exemplo.com"
-            value={url}
-            onChange={(e) => setUrl(e.target.value)}
-            style={{
-              flex: 1,
-              padding: "10px 16px",
-              fontSize: "1rem",
-              border: "1px solid #ddd",
-              borderRadius: 8,
-            }}
-            onKeyDown={(e) => e.key === "Enter" && handleAnalyze()}
-          />
-          <button
-            onClick={handleAnalyze}
-            disabled={loading}
-            style={{
-              padding: "10px 24px",
-              background: loading ? "#888" : "#1a1a2e",
-              color: "white",
-              border: "none",
-              borderRadius: 8,
-              cursor: loading ? "not-allowed" : "pointer",
-              fontWeight: 600,
-            }}
-          >
-            {loading ? "Analisando..." : "Analisar"}
-          </button>
+    <div style={{ display: "grid", gap: 20 }}>
+      <section style={{ display: "grid", gap: 16 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "center" }}>
+          <div>
+            <h2 style={{ fontSize: 22, margin: 0 }}>Painel de analise</h2>
+            {auth && (
+              <p style={{ margin: "4px 0 0", color: "#667085", fontSize: 14 }}>
+                {auth.user.email} · {auth.user.role}
+              </p>
+            )}
+          </div>
+          {auth && (
+            <button type="button" onClick={handleLogout} style={secondaryButton}>
+              Sair
+            </button>
+          )}
         </div>
-        {error && <p style={{ color: "#e00", marginTop: 12 }}>{error}</p>}
-      </section>
 
-      {result && (
-        <section>
-          <h2 style={{ fontSize: "1.25rem", marginBottom: 16 }}>Resultado da Análise</h2>
+        {!auth ? (
+          <div style={panel}>
+            <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
+              <button
+                type="button"
+                onClick={() => setAuthMode("register")}
+                style={authMode === "register" ? primaryButton : secondaryButton}
+              >
+                Criar acesso
+              </button>
+              <button
+                type="button"
+                onClick={() => setAuthMode("login")}
+                style={authMode === "login" ? primaryButton : secondaryButton}
+              >
+                Entrar
+              </button>
+            </div>
 
-          <div style={{ display: "flex", gap: 16, marginBottom: 24 }}>
-            <div style={{ flex: 1, background: "white", padding: 20, borderRadius: 12, boxShadow: "0 2px 8px rgba(0,0,0,0.08)", textAlign: "center" }}>
-              <div style={{ fontSize: "2.5rem", fontWeight: "bold", color: (result.scores?.seo?.score ?? 0) >= 80 ? "#0a0" : (result.scores?.seo?.score ?? 0) >= 50 ? "#f90" : "#e00" }}>
-                {result.scores?.seo?.score ?? "—"}
-              </div>
-              <div style={{ color: "#666", fontSize: "0.9rem" }}>SEO Score</div>
-              {result.scores?.seo && (
-                <div style={{ fontSize: "0.8rem", color: "#999", marginTop: 4 }}>
-                  Cobertura: {(result.scores.seo.coverage * 100).toFixed(0)}% | Confiança: {result.scores.seo.confidence}%
-                </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
+              <label style={fieldLabel}>
+                E-mail
+                <input value={email} onChange={(e) => setEmail(e.target.value)} style={inputStyle} />
+              </label>
+              <label style={fieldLabel}>
+                Senha
+                <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} style={inputStyle} />
+              </label>
+              {authMode === "register" && (
+                <>
+                  <label style={fieldLabel}>
+                    Nome
+                    <input value={name} onChange={(e) => setName(e.target.value)} style={inputStyle} />
+                  </label>
+                  <label style={fieldLabel}>
+                    Organizacao
+                    <input value={organizationName} onChange={(e) => setOrganizationName(e.target.value)} style={inputStyle} />
+                  </label>
+                </>
               )}
             </div>
-            <div style={{ flex: 1, background: "white", padding: 20, borderRadius: 12, boxShadow: "0 2px 8px rgba(0,0,0,0.08)", textAlign: "center" }}>
-              <div style={{ fontSize: "2.5rem", fontWeight: "bold", color: (result.scores?.geo?.score ?? 0) >= 80 ? "#0a0" : (result.scores?.geo?.score ?? 0) >= 50 ? "#f90" : "#e00" }}>
-                {result.scores?.geo?.score ?? "—"}
-              </div>
-              <div style={{ color: "#666", fontSize: "0.9rem" }}>GEO Readiness</div>
-              {result.scores?.geo && (
-                <div style={{ fontSize: "0.8rem", color: "#999", marginTop: 4 }}>
-                  Cobertura: {(result.scores.geo.coverage * 100).toFixed(0)}% | Confiança: {result.scores.geo.confidence}%
-                </div>
-              )}
+
+            <button type="button" onClick={handleAuth} disabled={loading} style={{ ...primaryButton, marginTop: 16 }}>
+              {loading ? "Processando..." : authMode === "register" ? "Criar e entrar" : "Entrar"}
+            </button>
+          </div>
+        ) : (
+          <div style={panel}>
+            <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) auto", gap: 12 }}>
+              <input
+                type="url"
+                value={url}
+                onChange={(event) => setUrl(event.target.value)}
+                onKeyDown={(event) => event.key === "Enter" && handleAnalyze()}
+                placeholder="https://exemplo.com"
+                style={inputStyle}
+              />
+              <button type="button" onClick={handleAnalyze} disabled={loading} style={primaryButton}>
+                {loading ? "Analisando..." : "Analisar"}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {error && (
+          <div style={{ border: "1px solid #fecdca", background: "#fffbfa", color: "#b42318", borderRadius: 8, padding: 12 }}>
+            {error}
+          </div>
+        )}
+      </section>
+
+      {auth && (
+        <section style={panel}>
+          <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "center", marginBottom: 12 }}>
+            <h3 style={sectionTitle}>Analises recentes</h3>
+            <button type="button" onClick={() => refreshHistory(auth.accessToken)} disabled={loading} style={secondaryButton}>
+              Atualizar
+            </button>
+          </div>
+          <div style={{ display: "grid", gap: 8 }}>
+            {history.map((item) => (
+              <article
+                key={item.id}
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "minmax(0, 1fr) auto",
+                  gap: 12,
+                  alignItems: "center",
+                  border: "1px solid #eaecf0",
+                  borderRadius: 8,
+                  padding: 12,
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => handleSelectAnalysis(item.id)}
+                  style={{
+                    border: 0,
+                    background: "transparent",
+                    color: "#101828",
+                    cursor: "pointer",
+                    minWidth: 0,
+                    padding: 0,
+                    textAlign: "left",
+                  }}
+                >
+                  <strong style={{ display: "block", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {item.url ?? item.id}
+                  </strong>
+                  <small style={{ color: "#667085" }}>
+                    {new Date(item.createdAt).toLocaleString("pt-BR")} · {item.status} · SEO {item.scores.seo?.score ?? "-"} · GEO {item.scores.geo?.score ?? "-"}
+                  </small>
+                </button>
+                <button type="button" onClick={() => handleReanalyze(item.id)} disabled={loading || item.status !== "completed"} style={secondaryButton}>
+                  Reanalisar
+                </button>
+              </article>
+            ))}
+            {history.length === 0 && <p style={{ color: "#667085", margin: 0 }}>Nenhuma analise criada ainda.</p>}
+          </div>
+        </section>
+      )}
+
+      {result && (
+        <section style={{ display: "grid", gap: 16 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
+            <ScoreCard label="SEO Score" score={result.scores.seo} />
+            <ScoreCard label="GEO Readiness" score={result.scores.geo} />
+            <div style={metricPanel}>
+              <strong>Status</strong>
+              <span style={{ color: result.status === "completed" ? "#16803c" : "#b26a00", fontSize: 28, fontWeight: 800 }}>
+                {result.status}
+              </span>
+              <small>{result.progress}% · {result.url}</small>
             </div>
           </div>
 
-          {result.findings && result.findings.length > 0 && (
-            <div>
-              <h3 style={{ fontSize: "1.1rem", marginBottom: 12 }}>
-                Findings ({result.findings.length})
-              </h3>
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                {result.findings.map((f: any, i: number) => (
-                  <div
-                    key={i}
-                    style={{
-                      background: "white",
-                      padding: "12px 16px",
-                      borderRadius: 8,
-                      borderLeft: `4px solid ${
-                        f.status === "PASS" ? "#0a0" : f.status === "FAIL" ? "#e00" : f.status === "WARN" ? "#f90" : "#999"
-                      }`,
-                      boxShadow: "0 1px 4px rgba(0,0,0,0.06)",
-                    }}
-                  >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                      <strong style={{ fontSize: "0.95rem" }}>{f.title}</strong>
-                      <span style={{
-                        padding: "2px 8px",
-                        borderRadius: 4,
-                        fontSize: "0.75rem",
-                        background: f.severity === "critical" ? "#fee" : f.severity === "high" ? "#fec" : "#eee",
-                        color: f.severity === "critical" ? "#c00" : f.severity === "high" ? "#960" : "#666",
-                        fontWeight: 600,
-                      }}>
-                        {f.severity} | {f.priority} | {(f.estimatedScoreGain ?? 0) > 0 ? `+${f.estimatedScoreGain} pts` : ""}
-                      </span>
+          <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.2fr) minmax(280px, 0.8fr)", gap: 16 }}>
+            <div style={panel}>
+              <h3 style={sectionTitle}>Findings prioritarios</h3>
+              <div style={{ display: "grid", gap: 8 }}>
+                {prioritizedFindings.map((finding) => (
+                  <article key={finding.ruleKey} style={{ border: "1px solid #eaecf0", borderLeft: `4px solid ${statusColor(finding.status)}`, borderRadius: 8, padding: 12 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                      <strong>{finding.title}</strong>
+                      <span style={badge}>{finding.priority}</span>
                     </div>
-                    <div style={{ fontSize: "0.85rem", color: "#666", marginTop: 4 }}>
-                      Status: <strong>{f.status}</strong> — Categoria: {f.category}
-                    </div>
-                  </div>
+                    <p style={{ margin: "6px 0", color: "#475467", fontSize: 14 }}>{finding.explanation ?? finding.remediation}</p>
+                    <small style={{ color: "#667085" }}>{finding.status} · {finding.category} · ganho {finding.estimatedScoreGain}</small>
+                  </article>
                 ))}
+                {prioritizedFindings.length === 0 && <p style={{ color: "#667085", margin: 0 }}>Nenhum finding pendente relevante.</p>}
               </div>
             </div>
-          )}
 
-          <div style={{ marginTop: 24, fontSize: "0.8rem", color: "#999", fontStyle: "italic" }}>
-            As pontuações GEO e AI Visibility são indicadores proprietários de preparação e visibilidade observada. Não representam notas oficiais do Google, ChatGPT, Claude, Gemini ou de qualquer outro mecanismo, nem garantem indexação, citação, ranking ou recomendação.
+            <div style={panel}>
+              <h3 style={sectionTitle}>Plano de acao</h3>
+              <div style={{ display: "grid", gap: 8 }}>
+                {result.actionItems.slice(0, 8).map((item) => (
+                  <article key={item.id} style={{ border: "1px solid #eaecf0", borderRadius: 8, padding: 12 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                      <strong>{item.title}</strong>
+                      <span style={badge}>{item.priority}</span>
+                    </div>
+                    <small style={{ color: "#667085" }}>
+                      {item.discipline} · impacto {item.impact} · esforco {item.effort} · ganho {item.estimatedScoreGain}
+                    </small>
+                  </article>
+                ))}
+                {result.actionItems.length === 0 && <p style={{ color: "#667085", margin: 0 }}>Nenhuma acao gerada.</p>}
+              </div>
+            </div>
           </div>
         </section>
       )}
     </div>
   );
 }
+
+function ScoreCard({ label, score }: { label: string; score: ScoreSummary | null }) {
+  const value = score?.score ?? 0;
+  return (
+    <div style={metricPanel}>
+      <strong>{label}</strong>
+      <span style={{ color: scoreColor(value), fontSize: 42, lineHeight: 1, fontWeight: 850 }}>{score ? value : "-"}</span>
+      <small>{score ? `cobertura ${Math.round(score.coverage * 100)}% · confianca ${score.confidence}%` : "sem resultado"}</small>
+    </div>
+  );
+}
+
+const panel: React.CSSProperties = {
+  background: "#fff",
+  border: "1px solid #eaecf0",
+  borderRadius: 8,
+  padding: 16,
+};
+
+const metricPanel: React.CSSProperties = {
+  ...panel,
+  display: "grid",
+  gap: 8,
+  minHeight: 132,
+};
+
+const sectionTitle: React.CSSProperties = {
+  fontSize: 16,
+  margin: "0 0 12px",
+};
+
+const fieldLabel: React.CSSProperties = {
+  display: "grid",
+  gap: 6,
+  color: "#344054",
+  fontSize: 13,
+  fontWeight: 650,
+};
+
+const inputStyle: React.CSSProperties = {
+  minWidth: 0,
+  border: "1px solid #d0d5dd",
+  borderRadius: 8,
+  padding: "10px 12px",
+  fontSize: 15,
+};
+
+const primaryButton: React.CSSProperties = {
+  border: "1px solid #1a1a2e",
+  borderRadius: 8,
+  background: "#1a1a2e",
+  color: "#fff",
+  cursor: "pointer",
+  fontWeight: 750,
+  padding: "10px 14px",
+};
+
+const secondaryButton: React.CSSProperties = {
+  border: "1px solid #d0d5dd",
+  borderRadius: 8,
+  background: "#fff",
+  color: "#344054",
+  cursor: "pointer",
+  fontWeight: 700,
+  padding: "10px 14px",
+};
+
+const badge: React.CSSProperties = {
+  alignSelf: "flex-start",
+  background: "#eef4ff",
+  borderRadius: 6,
+  color: "#3538cd",
+  fontSize: 12,
+  fontWeight: 800,
+  padding: "2px 8px",
+};
