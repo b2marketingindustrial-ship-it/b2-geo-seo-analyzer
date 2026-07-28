@@ -10,10 +10,11 @@ escolher um provedor definitivo.
 - PostgreSQL, Redis e MinIO via Docker Compose.
 - Migracoes Prisma no boot da API.
 - Healthcheck publico em `GET /v1/health`.
+- Fila BullMQ/Redis para analises `queued -> running -> completed`.
 - Smoke test de cadastro, login implicito, criacao de analise e leitura do run.
 
-O worker-crawler ainda roda integrado ao fluxo sincrono da API. A extracao para
-fila/worker continuo fica como etapa seguinte do MVP.
+O processor BullMQ roda junto da API neste baseline. A extracao para um
+container dedicado de worker fica como proxima evolucao operacional.
 
 ## Preparacao
 

@@ -108,6 +108,10 @@ async function readApi<T>(path: string, token: string, init?: RequestInit): Prom
   return body as T;
 }
 
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export default function HomePage() {
   const [auth, setAuth] = useState<AuthState | null>(null);
   const [email, setEmail] = useState("demo@b2geoseo.local");
@@ -189,12 +193,29 @@ export default function HomePage() {
   }
 
   async function loadAnalysis(id: string, token: string) {
-    const [detail, findings, actionItems] = await Promise.all([
-      readApi<Omit<AnalysisResult, "findings" | "actionItems">>(`/v1/analysis-runs/${id}`, token),
+    const detail = await readApi<Omit<AnalysisResult, "findings" | "actionItems">>(`/v1/analysis-runs/${id}`, token);
+    if (detail.status !== "completed") {
+      setResult({ ...detail, findings: [], actionItems: [] });
+      return detail;
+    }
+
+    const [findings, actionItems] = await Promise.all([
       readApi<Finding[]>(`/v1/analysis-runs/${id}/findings`, token),
       readApi<ActionItem[]>(`/v1/analysis-runs/${id}/action-items`, token),
     ]);
     setResult({ ...detail, findings, actionItems });
+    return detail;
+  }
+
+  async function waitForAnalysis(id: string, token: string) {
+    const deadline = Date.now() + 120_000;
+    let detail = await loadAnalysis(id, token);
+    while (Date.now() < deadline && detail.status !== "completed" && detail.status !== "failed") {
+      await sleep(2_000);
+      detail = await loadAnalysis(id, token);
+      await refreshHistory(token);
+    }
+    return detail;
   }
 
   async function handleAnalyze() {
@@ -212,7 +233,7 @@ export default function HomePage() {
         },
       );
 
-      await loadAnalysis(created.id, auth.accessToken);
+      await waitForAnalysis(created.id, auth.accessToken);
       await refreshHistory(auth.accessToken);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Erro ao analisar a URL");
@@ -242,7 +263,7 @@ export default function HomePage() {
       const created = await readApi<{ id: string }>(`/v1/analysis-runs/${id}/reanalyze`, auth.accessToken, {
         method: "POST",
       });
-      await loadAnalysis(created.id, auth.accessToken);
+      await waitForAnalysis(created.id, auth.accessToken);
       await refreshHistory(auth.accessToken);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Erro ao reanalisar");

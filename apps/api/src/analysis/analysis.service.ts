@@ -4,6 +4,7 @@ import { loadRuleset, evaluateRule, calculateScore, generateActionItems, compare
 import { extractMetadata, extractHeadings, extractLinks, extractImages, extractSchemas, extractTextBlocks, parseRobotsTxt } from '@b2/analyzers';
 import type { NormalizedFacts, FindingEvaluation, ScoreResult, ActionItem, ScoreComparison, FindingState, Evidence } from '@b2/contracts';
 import { AISemanticService } from './ai-semantic.service';
+import { AnalysisQueueService } from './analysis-queue.service';
 import { PrismaService } from '../database/prisma.service';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -48,6 +49,7 @@ export class AnalysisService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly aiSemantic: AISemanticService,
+    private readonly queue: AnalysisQueueService,
   ) {}
 
   async create(
@@ -56,28 +58,71 @@ export class AnalysisService {
   ) {
     const { organizationId, projectId, userId } = await this.resolveContext(dto.projectId, auth);
     const urlId = await this.ensureUrl(projectId, dto.url);
+    const requestedModules = dto.type === 'ai_visibility' ? ['ai_visibility'] : ['seo', 'geo'];
 
     const run = await this.prisma.analysisRun.create({
       data: {
         organizationId, projectId, urlId,
         type: dto.type || 'page',
         source: dto.source || 'api',
+        status: 'queued',
+        progress: 0,
+        createdBy: userId,
+        requestedModules,
+      },
+    });
+
+    const enqueued = await this.queue.enqueue(run.id).catch((error) => {
+      const message = error instanceof Error ? error.message : String(error);
+      Logger.warn(`Fila indisponivel; processando analise ${run.id} inline: ${message}`);
+      return false;
+    });
+
+    if (!enqueued) {
+      await this.processQueuedAnalysis(run.id);
+      const finished = await this.prisma.analysisRun.findUnique({ where: { id: run.id } });
+      return {
+        id: run.id,
+        status: finished?.status ?? 'failed',
+        progress: finished?.progress ?? 100,
+        links: { self: `/v1/analysis-runs/${run.id}` },
+      };
+    }
+
+    return { id: run.id, status: 'queued', progress: 0, links: { self: `/v1/analysis-runs/${run.id}` } };
+  }
+
+  /** Executa toda a análise (SEO + GEO) e devolve os resultados calculados, sem persistir. */
+  async processQueuedAnalysis(runId: string): Promise<void> {
+    const run = await this.prisma.analysisRun.findUnique({ where: { id: runId } });
+    if (!run) throw new Error(`Analise ${runId} nao encontrada`);
+
+    const url = run.urlId ? await this.prisma.url.findUnique({ where: { id: run.urlId } }) : null;
+    if (!url?.normalizedUrl) throw new Error(`Analise ${runId} sem URL normalizada`);
+
+    await this.clearPreviousResults(run.id);
+    await this.prisma.analysisRun.update({
+      where: { id: run.id },
+      data: {
         status: 'running',
         progress: 10,
         startedAt: new Date(),
-        createdBy: userId,
-        requestedModules: ['seo', 'geo'],
+        completedAt: null,
+        errorSummary: null,
       },
     });
 
     try {
-      const computed = await this.computeAnalysis(dto.url);
-      await this.persistResults(run.id, organizationId, projectId, urlId, computed);
+      const computed = await this.computeAnalysis(url.normalizedUrl);
+      await this.prisma.analysisRun.update({ where: { id: run.id }, data: { progress: 80 } });
+      await this.persistResults(run.id, run.organizationId, run.projectId, run.urlId, computed);
       const primary = computed.seo ?? computed.geo;
       await this.prisma.analysisRun.update({
         where: { id: run.id },
         data: {
-          status: 'completed', progress: 100, completedAt: new Date(),
+          status: 'completed',
+          progress: 100,
+          completedAt: new Date(),
           coverage: primary?.coverage ?? 0,
           confidence: primary?.confidence ?? 0,
           completedModules: ['seo', 'geo'],
@@ -87,19 +132,41 @@ export class AnalysisService {
           },
         },
       });
-      return { id: run.id, status: 'completed', progress: 100, links: { self: `/v1/analysis-runs/${run.id}` } };
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Erro desconhecido';
-      Logger.error(`Falha na análise ${run.id}: ${message}`);
+      Logger.error(`Falha na analise ${run.id}: ${message}`);
       await this.prisma.analysisRun.update({
         where: { id: run.id },
-        data: { status: 'failed', errorSummary: message.substring(0, 500), completedAt: new Date() },
+        data: {
+          status: 'failed',
+          progress: 100,
+          errorSummary: message.substring(0, 500),
+          completedAt: new Date(),
+        },
       });
-      return { id: run.id, status: 'failed', progress: 100, links: { self: `/v1/analysis-runs/${run.id}` } };
+      throw error;
     }
   }
 
-  /** Executa toda a análise (SEO + GEO) e devolve os resultados calculados, sem persistir. */
+  private async clearPreviousResults(runId: string): Promise<void> {
+    const findings = await this.prisma.finding.findMany({ where: { analysisRunId: runId }, select: { id: true } });
+    const findingIds = findings.map((finding) => finding.id);
+    const plans = await this.prisma.actionPlan.findMany({ where: { sourceAnalysisRunId: runId }, select: { id: true } });
+    const planIds = plans.map((plan) => plan.id);
+
+    if (planIds.length > 0) {
+      await this.prisma.actionItem.deleteMany({ where: { actionPlanId: { in: planIds } } });
+      await this.prisma.actionPlan.deleteMany({ where: { id: { in: planIds } } });
+    }
+    if (findingIds.length > 0) {
+      await this.prisma.actionItem.deleteMany({ where: { findingId: { in: findingIds } } });
+      await this.prisma.evidence.deleteMany({ where: { findingId: { in: findingIds } } });
+      await this.prisma.finding.deleteMany({ where: { id: { in: findingIds } } });
+    }
+    await this.prisma.score.deleteMany({ where: { analysisRunId: runId } });
+    await this.prisma.pageSnapshot.deleteMany({ where: { analysisRunId: runId } });
+  }
+
   private async computeAnalysis(url: string): Promise<ComputedAnalysis> {
     const facts = await this.collectFactsAsync(url);
 

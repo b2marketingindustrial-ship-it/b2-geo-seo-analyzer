@@ -3,6 +3,8 @@ const dashboardUrl = process.env.DASHBOARD_URL ?? 'http://localhost:3000';
 const suffix = Date.now();
 const email = process.env.SMOKE_EMAIL ?? `smoke+${suffix}@example.com`;
 const password = process.env.SMOKE_PASSWORD ?? `SmokePass-${suffix}!`;
+const timeoutMs = Number(process.env.SMOKE_TIMEOUT_MS ?? 120_000);
+const pollIntervalMs = Number(process.env.SMOKE_POLL_INTERVAL_MS ?? 2_000);
 
 async function request(url, options = {}) {
   const response = await fetch(url, {
@@ -60,11 +62,18 @@ async function main() {
 
   if (!analysis.id) throw new Error('Analysis run did not return id');
 
-  const run = await request(`${apiUrl}/v1/analysis-runs/${analysis.id}`, {
-    headers: { authorization: `Bearer ${auth.accessToken}` },
-  });
+  let run = null;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    run = await request(`${apiUrl}/v1/analysis-runs/${analysis.id}`, {
+      headers: { authorization: `Bearer ${auth.accessToken}` },
+    });
 
-  if (run.status !== 'completed') throw new Error(`Analysis did not complete: ${run.status}`);
+    if (run.status === 'completed' || run.status === 'failed') break;
+    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+  }
+
+  if (run?.status !== 'completed') throw new Error(`Analysis did not complete: ${run?.status ?? 'timeout'}`);
 
   console.log(
     JSON.stringify(
